@@ -14,7 +14,8 @@
 #' @param direction Character, should be either "vertical" to flip the y axis or
 #'   "horizontal" to flip the x axis.
 #' @concept Specification of affine transformations
-#' @exportClass AffineTransform
+NULL
+
 setOldClass("AffineTransform")
 
 #' @rdname AffineTransform
@@ -97,3 +98,5 @@ combineTransforms <- function(x, y, bbox) {
     transformation(bfi) <- out
     bfi
 }
+
+# Recording transformations in the SFE object, in affine_info in int_metadata--------
