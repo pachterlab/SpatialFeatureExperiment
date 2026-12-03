@@ -21,25 +21,6 @@ test_that("rowFeatureData getter", {
     expect_null(rfd)
 })
 
-test_that("geometryFeatureData getter", {
-    annotGraph(sfe, "myofiber_tri2nb") <-
-        findSpatialNeighbors(sfe, type = "myofiber_simplified", MARGIN = 3L,
-                             method = "tri2nb", dist_type = "idw",
-                             zero.policy = TRUE
-        )
-    sfe <- annotGeometryMoransI(sfe, features = "area",
-                                annotGraphName = "myofiber_tri2nb",
-                                annotGeometryName = "myofiber_simplified",
-                                zero.policy = TRUE
-    )
-    gfd <- geometryFeatureData(sfe, "myofiber_simplified", 3L)
-    expect_s4_class(gfd, "DataFrame")
-    expect_equal(names(gfd), c("moran_Vis5A", "K_Vis5A"))
-    expect_equal(rownames(gfd), names(annotGeometry(sfe, "myofiber_simplified")))
-    expect_true(is.numeric(gfd["area", "moran_Vis5A"]))
-    expect_true(is.na(gfd["perimeter", "moran_Vis5A"]))
-})
-
 sfe2 <- sfe[,sfe$in_tissue]
 sfe2 <- normalizeRnaCounts.se(sfe2)
 sfe2 <- runPCA(sfe2, ncomponents = 10)
@@ -185,7 +166,7 @@ test_that("Deal with featureData in cbind, when both SFE objects have featureDat
     name_expect <- c("moran_Vis5A", "K_Vis5A", "moran_sample02", "K_sample02")
     cfd <- colFeatureData(sfe_c)
     expect_equal(names(cfd), name_expect)
-    afd <- geometryFeatureData(sfe_c, "myofiber_simplified", 3L)
+    afd <- annotFeatureData(sfe_c, "myofiber_simplified")
     expect_equal(names(afd), name_expect)
     rfd <- reducedDimFeatureData(sfe_c, "PCA")
     expect_equal(names(rfd), name_expect)
@@ -204,7 +185,7 @@ test_that("Deal with featureData in cbind, when only one SFE objects has feature
     name_expect <- c("moran_Vis5A", "K_Vis5A")
     cfd <- colFeatureData(sfe_c)
     expect_equal(names(cfd), name_expect)
-    afd <- geometryFeatureData(sfe_c, "myofiber_simplified", 3L)
+    afd <- annotFeatureData(sfe_c, "myofiber_simplified")
     expect_equal(names(afd), name_expect)
     rfd <- reducedDimFeatureData(sfe_c, "PCA")
     expect_equal(names(rfd), name_expect)

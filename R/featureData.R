@@ -52,16 +52,6 @@ rowFeatureData <- function(sfe) {
     mcols(rowData(sfe))
 }
 
-#' @rdname colFeatureData
-#' @export
-geometryFeatureData <- function(sfe, type, MARGIN = 2L) {
-    lifecycle::deprecate_soft("1.16.0", "geometryFeatureData()", "annotFeatureData()",
-                              details = "Feature data is deprecated for rowGeometries and colGeometries")
-    geo_fun <- switch (MARGIN, rowGeometry, colGeometry, annotGeometry)
-    df <- geo_fun(sfe, type, sample_id = "all")
-    attr(df, "featureData")
-}
-
 `geometryFeatureData<-` <- function(sfe, type, MARGIN = 2L, value) {
     geo_fun <- switch (MARGIN, rowGeometry, colGeometry, annotGeometry)
     geo_fun_setter <- switch (MARGIN, `rowGeometry<-`, `colGeometry<-`, `annotGeometry<-`)

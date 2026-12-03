@@ -42,7 +42,7 @@ test_that("Change sample ID", {
     name_expect <- c("moran_sample01", "K_sample01")
     cfd <- colFeatureData(sfe)
     expect_equal(names(cfd), name_expect)
-    afd <- geometryFeatureData(sfe, "myofiber_simplified", 3L)
+    afd <- annotFeatureData(sfe, "myofiber_simplified")
     expect_equal(names(afd), name_expect)
     rfd <- reducedDimFeatureData(sfe, "PCA")
     expect_equal(names(rfd), name_expect)
