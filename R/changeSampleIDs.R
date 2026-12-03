@@ -57,18 +57,11 @@ changeSampleIDs <- function(sfe, replacement) {
             nms <- gsub(paste0("_", original), paste0("_", replacement[i]), nms)
             names(colFeatureData(sfe)) <- nms
         }
-        # colGeometries
-        for (n in colGeometryNames(sfe)) {
-            if (!is.null(geometryFeatureData(sfe, n, 2L))) {
-                nms <- names(geometryFeatureData(sfe, n, 2L))
-                nms <- gsub(paste0("_", original), paste0("_", replacement[i]), nms)
-                names(geometryFeatureData(sfe, n, 2L)) <- nms
-            }
-        }
+        
         # annotGeometries
         for (n in annotGeometryNames(sfe)) {
-            if (!is.null(geometryFeatureData(sfe, n, 3L))) {
-                nms <- names(geometryFeatureData(sfe, n, 3L))
+            if (!is.null(annotFeatureData(sfe, n, 3L))) {
+                nms <- names(annotFeatureData(sfe, n, 3L))
                 nms <- gsub(paste0("_", original), paste0("_", replacement[i]), nms)
                 names(geometryFeatureData(sfe, n, 3L)) <- nms
             }

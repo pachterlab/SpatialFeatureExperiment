@@ -3,7 +3,6 @@
 \name{colFeatureData}
 \alias{colFeatureData}
 \alias{rowFeatureData}
-\alias{geometryFeatureData}
 \alias{annotFeatureData}
 \alias{reducedDimFeatureData}
 \title{Get global spatial analysis results and metadata of colData, rowData, and
@@ -12,8 +11,6 @@ geometries}
 colFeatureData(sfe)
 
 rowFeatureData(sfe)
-
-geometryFeatureData(sfe, type, MARGIN = 2L)
 
 annotFeatureData(sfe, type)
 
@@ -24,11 +21,11 @@ reducedDimFeatureData(sfe, dimred)
 
 \item{type}{Which geometry, can be name (character) or index (integer)}
 
-\item{MARGIN}{Integer, 1 means rowGeometry, 2 means colGeometry, and 3 means
-annotGeometry. Defaults to 2, colGeometry.}
-
 \item{dimred}{Name of a dimension reduction, can be seen in
 \code{\link[SingleCellExperiment]{reducedDimNames}}.}
+
+\item{MARGIN}{Integer, 1 means rowGeometry, 2 means colGeometry, and 3 means
+annotGeometry. Defaults to 2, colGeometry.}
 }
 \value{
 A \code{DataFrame}.

@@ -212,23 +212,6 @@ setMethod(
                 reducedDimFeatureData(out, n) <- new_rd_fds[[n]]
             }
         }
-        # Combine colGeometry featureData
-        if (length(colGeometryNames(out))) {
-            fds <- lapply(args, function(x) {
-                cgns <- colGeometryNames(x)
-                f <- lapply(cgns, geometryFeatureData, sfe = x, MARGIN = 2L)
-                names(f) <- cgns
-                f
-            })
-            new_cg_fds <- Reduce(.combine_reduceddim_fd, fds)
-            all_null <- is.null(unlist(new_cg_fds))
-            if (!all_null) {
-                for (n in cgns) {
-                    geometryFeatureData(out, n, MARGIN = 2) <- new_cg_fds[[n]]
-                }
-            }
-            cgns <- colGeometryNames(out)
-        }
         # Combine colData featureData
         cd_fds <- lapply(args, colFeatureData)
         cd_fds_new <- Reduce(.combine_fd, cd_fds)
