@@ -107,7 +107,7 @@ Suggests:
     testthat (>= 3.0.0),
     tidyr,
     VisiumIO,
-    Voyager (>= 1.7.2),
+    Voyager (>= 1.16.1),
     withr,
     xml2
 Remotes:

@@ -60,8 +60,8 @@ changeSampleIDs <- function(sfe, replacement) {
         
         # annotGeometries
         for (n in annotGeometryNames(sfe)) {
-            if (!is.null(annotFeatureData(sfe, n, 3L))) {
-                nms <- names(annotFeatureData(sfe, n, 3L))
+            if (!is.null(annotFeatureData(sfe, n))) {
+                nms <- names(annotFeatureData(sfe, n))
                 nms <- gsub(paste0("_", original), paste0("_", replacement[i]), nms)
                 names(geometryFeatureData(sfe, n, 3L)) <- nms
             }
