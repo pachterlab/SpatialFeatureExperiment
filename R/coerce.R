@@ -158,7 +158,13 @@ NULL
                     out_path = out_path,
                     ... # this arg goes to `sf::st_buffer`, see `df2sf`
                     )
-    if (!use_duckdb) rownames(cg_sfc) <- rownames(coords_use)
+    if (!use_duckdb) {
+        rownames(cg_sfc) <- rownames(coords_use)
+    } else if (inherits(cg_sfc, "DuckDBDataFrame") && !is.null(rownames(coords_use))) {
+        cg_sfc <- DuckDBDataFrame::DuckDBDataFrame(DuckDBDataFrame::tblconn(cg_sfc),
+                                                   datacols = colnames(cg_sfc),
+                                                   keycol = list(barcode = rownames(coords_use)))
+    }
     cg_sfc
 }
 setAs(

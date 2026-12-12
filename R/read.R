@@ -206,6 +206,16 @@ read10xVisiumSFE <- function(dirs,
             centroids <- DuckDBSpatial::readGeoParquet(centroid_parquet)
         }
     }
+    # Use cell_id as the key column so row identities match colnames(sce)
+    cell <- DuckDBDataFrame::DuckDBDataFrame(DuckDBDataFrame::tblconn(cell),
+                                             datacols = colnames(cell),
+                                             keycol = list(cell_id = as.character(as.vector(cell$cell_id))))
+    nuc <- DuckDBDataFrame::DuckDBDataFrame(DuckDBDataFrame::tblconn(nuc),
+                                            datacols = colnames(nuc),
+                                            keycol = list(cell_id = as.character(as.vector(nuc$cell_id))))
+    centroids <- DuckDBDataFrame::DuckDBDataFrame(DuckDBDataFrame::tblconn(centroids),
+                                                  datacols = colnames(centroids),
+                                                  keycol = list(cell_id = as.character(as.vector(centroids$cell_id))))
     list(cell_seg = cell, nuc_seg = nuc, centroids = centroids)
 }
 
@@ -351,6 +361,8 @@ read10xVisiumSFE <- function(dirs,
         spe <- SpatialExperiment(assays = assays(sce), rowData = DataFrame(symbol = rowData(sce)$Symbol),
                                  sample_id = sample_id, colData = DataFrame(spd),
                                  spatialCoordsNames = c("pxl_col_in_fullres", "pxl_row_in_fullres"))
+        if (is.null(rownames(spatialCoords(spe))))
+            rownames(spatialCoords(spe)) <- colnames(spe)
         sfe <- .spe_to_sfe(spe,
                            colGeometries = NULL, rowGeometries = NULL,
                            annotGeometries = NULL, spatialCoordsNames = NULL,
