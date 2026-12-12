@@ -97,12 +97,20 @@ test_that("Convert SPE to SFE, with SpatRaster image", {
 })
 
 test_that("Convert SPE to SFE, when the SPE has BioFormatsImage", {
+    skip_if_not_installed("RBioFormats")
     fp <- tempfile()
     xenium <- XeniumOutput("v1")
     sfe <- readXenium(xenium)
     spe <- as(sfe, "SpatialExperiment")
     sfe2 <- toSpatialFeatureExperiment(spe)
     expect_s4_class(getImg(sfe2), "BioFormatsImage")
+
+    # The resolution argument of toSeurat() should read a different level of
+    # the OME-TIFF pyramid.
+    img <- getImg(sfe2)
+    arr_low <- SpatialFeatureExperiment:::.sfe_img_to_array(img, resolution = 4L)
+    arr_full <- SpatialFeatureExperiment:::.sfe_img_to_array(img, resolution = 1L)
+    expect_gt(max(dim(arr_full)[1:2]), max(dim(arr_low)[1:2]))
 })
 
 test_that("Convert SFE to Seurat, FOV without image", {
@@ -180,6 +188,19 @@ test_that("Convert SFE to Seurat, VisiumV2 with image", {
                  tolerance = 1e-8)
     expect_true(all(coords$x >= 0 & coords$x <= dim(img)[2L]))
     expect_true(all(coords$y >= 0 & coords$y <= dim(img)[1L]))
+
+    # maxcell downsamples a SpatRasterImage before it is loaded into memory.
+    # The scale factors must follow the stored, downsampled image.
+    seu_small <- toSeurat(sfe, image_scalefactors = "lowres", maxcell = 1e5,
+                          verbose = FALSE)
+    fov_small <- seu_small[[SeuratObject::Images(seu_small)[1]]]
+    img_small <- methods::slot(fov_small, "image")
+    expect_lt(max(dim(img_small)[1:2]), max(dim(img)[1:2]))
+    coords_small <- SeuratObject::GetTissueCoordinates(
+        fov_small, scale = "lowres", which = "centroids"
+    )
+    expect_true(all(coords_small$x >= 0 & coords_small$x <= dim(img_small)[2L]))
+    expect_true(all(coords_small$y >= 0 & coords_small$y <= dim(img_small)[1L]))
 
     # Images can be omitted, in which case a plain FOV is created
     seu2 <- toSeurat(sfe, image = FALSE, verbose = FALSE)

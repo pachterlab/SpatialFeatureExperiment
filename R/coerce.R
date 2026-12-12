@@ -807,10 +807,17 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
     key
 }
 
-.sfe_img_to_array <- function(img) {
+.sfe_img_to_array <- function(img, maxcell = 1e7, resolution = 4L,
+                              channel = NULL) {
     if (inherits(img, "SpatRasterImage")) {
-        # terra's array is already row major (row 1 is the top of the image)
-        arr <- terra::as.array(img)
+        # Convert through ExtImage so that large rasters can be downsampled
+        # before loading them into memory.
+        arr <- as.array(toExtImage(img, maxcell = maxcell, channel = channel))
+        arr <- if (length(dim(arr)) == 3L) {
+            aperm(arr, c(2L, 1L, 3L))
+        } else {
+            t(arr)
+        }
     } else if (inherits(img, "ExtImage")) {
         # ExtImage is width x height x channel, with row 1 at the top
         arr <- as.array(img)
@@ -820,7 +827,8 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
             t(arr)
         }
     } else if (inherits(img, "BioFormatsImage")) {
-        arr <- as.array(toExtImage(img))
+        arr <- as.array(toExtImage(img, resolution = resolution,
+                                   channel = channel))
         arr <- if (length(dim(arr)) == 3L) {
             aperm(arr, c(2L, 1L, 3L))
         } else {
@@ -850,7 +858,18 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
     if (length(dim(arr)) != 3L)
         stop("Images must have two or three dimensions.")
     rng <- range(arr, na.rm = TRUE)
-    if (is.finite(rng[2L]) && rng[2L] > 1) arr <- arr / 255
+    if (all(is.finite(rng)) && rng[2L] > 1) {
+        if (rng[2L] <= 255 && rng[1L] >= 0) {
+            # 8-bit image
+            arr <- arr / 255
+        } else {
+            # Higher bit depth (e.g. 16-bit Xenium morphology images). Stretch
+            # to the full display range so the image is not too dark.
+            arr <- (arr - rng[1L]) / (rng[2L] - rng[1L])
+        }
+    }
+    arr[arr < 0] <- 0
+    arr[arr > 1] <- 1
     if (dim(arr)[3L] == 1L) {
         arr <- array(rep(arr[, , 1L], 3L), dim = c(dim(arr)[1:2], 3L))
     } else if (dim(arr)[3L] > 3L) {
@@ -869,8 +888,8 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
     stats::setNames(e[1:4], c("xmin", "xmax", "ymin", "ymax"))
 }
 
-.sfe_img_scale <- function(img, extent) {
-    d <- tryCatch(dim(img), error = function(e) NULL)
+.sfe_img_scale <- function(img, extent, dims = NULL) {
+    d <- if (is.null(dims)) tryCatch(dim(img), error = function(e) NULL) else dims
     if (is.null(d) || length(d) < 2L) return(NULL)
     width <- extent[["xmax"]] - extent[["xmin"]]
     height <- extent[["ymax"]] - extent[["ymin"]]
@@ -1070,6 +1089,7 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
                         image = TRUE, molecules = TRUE,
                         flip = c("geometry", "none"),
                         image_scalefactors = c("lowres", "hires"),
+                        maxcell = 1e7, resolution = 4L,
                         verbose = TRUE) {
     check_installed(c("Seurat", "SeuratObject"))
     requireNamespace("Seurat", quietly = TRUE)
@@ -1188,8 +1208,11 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
             idx <- c(match(image_scalefactors, ids), seq_along(ids))
             idx <- unique(idx[!is.na(idx)])
             for (j in idx) {
-                arr <- tryCatch(.sfe_img_to_array(img_df$data[[j]]),
-                                error = function(e) NULL)
+                arr <- tryCatch(
+                    .sfe_img_to_array(img_df$data[[j]], maxcell = maxcell,
+                                      resolution = resolution),
+                    error = function(e) NULL
+                )
                 e <- tryCatch(.sfe_img_extent(img_df$data[[j]]),
                               error = function(e) NULL)
                 if (!is.null(arr) && !is.null(e)) {
@@ -1366,9 +1389,29 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
                 if (id == "lowres") lowres <- sc_j
                 if (id == "hires") hires <- sc_j
             }
-            selected_scale <- .sfe_img_scale(img_df$data[[selected_img]], img_ext)
-            if (is.null(lowres)) lowres <- selected_scale
-            if (is.null(hires)) hires <- selected_scale
+            # The stored image may have been downsampled (SpatRasterImage with
+            # maxcell) or read from a lower resolution of an OME-TIFF
+            # (BioFormatsImage with resolution). Use the dimensions of the
+            # stored array so that scale factors match the image that Seurat
+            # actually holds.
+            selected_scale <- .sfe_img_scale(
+                img_df$data[[selected_img]], img_ext, dims = dim(img_arr)
+            )
+            selected_id <- as.character(img_df$image_id[selected_img])
+            src_scale <- .sfe_img_scale(img_df$data[[selected_img]], img_ext)
+            # If the stored array is smaller than the source image, then it was
+            # downsampled. Both scale factors must then refer to the stored
+            # array, since it is the only image in the Seurat object.
+            rescaled <- is.null(src_scale) || is.null(selected_scale) ||
+                !isTRUE(all.equal(src_scale, selected_scale))
+            if (rescaled) {
+                lowres <- hires <- selected_scale
+            } else {
+                if (identical(selected_id, "lowres")) lowres <- selected_scale
+                if (identical(selected_id, "hires")) hires <- selected_scale
+                if (is.null(lowres)) lowres <- selected_scale
+                if (is.null(hires)) hires <- selected_scale
+            }
             if (is.null(lowres)) lowres <- 1
             if (is.null(hires)) hires <- lowres
             sfacs <- Seurat::scalefactors(
@@ -1449,6 +1492,16 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
 #'   bounding box.
 #' @param image_scalefactors Which image to store in the \code{VisiumV2}
 #'   object, \code{"lowres"} or \code{"hires"}. Ignored when \code{image = FALSE}.
+#' @param maxcell Maximum number of pixels retained when a
+#'   \code{SpatRasterImage} is loaded into memory, passed to
+#'   \code{\link{toExtImage}}. This downsamples large images before they are
+#'   converted to the Seurat image array. Defaults to \code{1e7}. Set to
+#'   \code{NULL} to disable downsampling, which will error if the
+#'   \code{SpatRasterImage} is not already in memory.
+#' @param resolution Integer, which resolution in a \code{BioFormatsImage}
+#'   (OME-TIFF) pyramid to read, passed to \code{\link{toExtImage}}. Defaults
+#'   to 4, a lower resolution that is more memory efficient. Ignored if only
+#'   one resolution is present.
 #' @param verbose Logical, whether to print progress messages.
 #' @return A \code{Seurat} object.
 #' @name toSeurat
@@ -1466,11 +1519,13 @@ setMethod(
     "toSeurat", "SpatialFeatureExperiment",
     function(x, assay = NULL, project = "SpatialFeatureExperiment",
              image = TRUE, molecules = TRUE, flip = c("geometry", "none"),
-             image_scalefactors = c("lowres", "hires"), verbose = TRUE) {
+             image_scalefactors = c("lowres", "hires"), maxcell = 1e7,
+             resolution = 4L, verbose = TRUE) {
         .sfe_to_seu(
             x, assay = assay, project = project, image = image,
             molecules = molecules, flip = flip,
-            image_scalefactors = image_scalefactors, verbose = verbose
+            image_scalefactors = image_scalefactors, maxcell = maxcell,
+            resolution = resolution, verbose = verbose
         )
     }
 )

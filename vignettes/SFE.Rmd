@@ -472,7 +472,9 @@ Conversely, an SFE object can be converted to a Seurat v5/v6 object with
 `toSeurat()`. Column geometries become fields of view (FOVs), with
 `centroids` and `segmentation` boundaries, and images are stored as
 `VisiumV2` objects when present. Alternative experiments become additional
-assays, and reduced dimensions are preserved.
+assays, and reduced dimensions are preserved. See the
+[SFE to Seurat vignette](SFE_to_Seurat.html) for a detailed walkthrough,
+including images and options for large images.
 ```{r}
 seu_conv <- toSeurat(sfe_conv_vis, verbose = FALSE)
 seu_conv
