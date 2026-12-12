@@ -776,3 +776,705 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
                           unit = unit,
                           BPPARAM = BPPARAM)
             })
+
+# Convert SFE to Seurat =======================================================
+
+.sfe_dr_key <- function(embeddings, dr_name) {
+    cnames <- colnames(embeddings)
+    base <- if (length(cnames)) sub("[0-9]+$", "", cnames[1L]) else dr_name
+    base <- gsub("[^A-Za-z0-9]+", "", base)
+    if (!nzchar(base)) base <- gsub("[^A-Za-z0-9]+", "", dr_name)
+    if (!nzchar(base)) base <- "DR"
+    if (!grepl("^[A-Za-z]", base)) base <- paste0("DR", base)
+    paste0(base, "_")
+}
+
+.sfe_img_key <- function(sample_id, used = character()) {
+    key <- tryCatch(
+        SeuratObject::Key(sample_id, quiet = TRUE),
+        error = function(e) {
+            paste0(gsub("[^A-Za-z0-9]+", "", as.character(sample_id)), "_")
+        }
+    )
+    if (is.null(key) || !nzchar(key)) key <- "sample_"
+    if (!grepl("_$", key)) key <- paste0(key, "_")
+    if (key %in% used) {
+        base <- sub("_$", "", key)
+        i <- 2L
+        while (paste0(base, i, "_") %in% used) i <- i + 1L
+        key <- paste0(base, i, "_")
+    }
+    key
+}
+
+.sfe_img_to_array <- function(img) {
+    if (inherits(img, "SpatRasterImage")) {
+        # terra's array is already row major (row 1 is the top of the image)
+        arr <- terra::as.array(img)
+    } else if (inherits(img, "ExtImage")) {
+        # ExtImage is width x height x channel, with row 1 at the top
+        arr <- as.array(img)
+        arr <- if (length(dim(arr)) == 3L) {
+            aperm(arr, c(2L, 1L, 3L))
+        } else {
+            t(arr)
+        }
+    } else if (inherits(img, "BioFormatsImage")) {
+        arr <- as.array(toExtImage(img))
+        arr <- if (length(dim(arr)) == 3L) {
+            aperm(arr, c(2L, 1L, 3L))
+        } else {
+            t(arr)
+        }
+    } else if (inherits(img, c(
+        "LoadedSpatialImage", "StoredSpatialImage", "RemoteSpatialImage"
+    ))) {
+        r <- SpatialExperiment::imgRaster(img)
+        if (is.array(r) && length(dim(r)) == 3L) {
+            # EBImage stores images as width x height x channel
+            arr <- aperm(r, c(2L, 1L, 3L))
+        } else {
+            # Stored and remote images are returned as raster matrices with
+            # rows and columns in image orientation
+            r <- grDevices::as.raster(r)
+            rgb_v <- grDevices::col2rgb(r)
+            arr <- array(0, dim = c(nrow(r), ncol(r), 3L))
+            for (ch in seq_len(3L))
+                arr[, , ch] <- matrix(rgb_v[ch, ], nrow = nrow(r),
+                                      ncol = ncol(r)) / 255
+        }
+    } else {
+        stop("Cannot convert an image of class ", class(img)[1L], " to a Seurat image.")
+    }
+    if (length(dim(arr)) == 2L) arr <- array(arr, dim = c(dim(arr), 1L))
+    if (length(dim(arr)) != 3L)
+        stop("Images must have two or three dimensions.")
+    rng <- range(arr, na.rm = TRUE)
+    if (is.finite(rng[2L]) && rng[2L] > 1) arr <- arr / 255
+    if (dim(arr)[3L] == 1L) {
+        arr <- array(rep(arr[, , 1L], 3L), dim = c(dim(arr)[1:2], 3L))
+    } else if (dim(arr)[3L] > 3L) {
+        arr <- arr[, , 1:3, drop = FALSE]
+    }
+    arr
+}
+
+.sfe_img_extent <- function(img) {
+    if (!inherits(img, c("SpatRasterImage", "ExtImage", "BioFormatsImage")))
+        return(NULL)
+    e <- tryCatch(ext(img), error = function(e) NULL)
+    if (is.null(e)) return(NULL)
+    e <- as.vector(e)
+    if (length(e) < 4L || any(!is.finite(e[1:4]))) return(NULL)
+    stats::setNames(e[1:4], c("xmin", "xmax", "ymin", "ymax"))
+}
+
+.sfe_img_scale <- function(img, extent) {
+    d <- tryCatch(dim(img), error = function(e) NULL)
+    if (is.null(d) || length(d) < 2L) return(NULL)
+    width <- extent[["xmax"]] - extent[["xmin"]]
+    height <- extent[["ymax"]] - extent[["ymin"]]
+    denom <- max(width, height)
+    if (!is.finite(denom) || denom <= 0) return(NULL)
+    scale <- max(d[1:2]) / denom
+    if (is.finite(scale) && scale > 0) scale else NULL
+}
+
+.sfe_spot_diameter <- function(g) {
+    if (!inherits(g, "sf") || !nrow(g)) return(NULL)
+    geom <- sf::st_geometry(g)
+    keep <- !sf::st_is_empty(geom)
+    if (!any(keep)) return(NULL)
+    geom <- geom[keep]
+    areas <- tryCatch(as.numeric(sf::st_area(geom)), error = function(e) NULL)
+    if (is.null(areas)) return(NULL)
+    areas <- areas[is.finite(areas) & areas > 0]
+    if (!length(areas)) return(NULL)
+    nverts <- vapply(geom, function(x) {
+        nrow(tryCatch(sf::st_coordinates(x), error = function(e) matrix(numeric(), 0, 2)))
+    }, integer(1L))
+    nverts <- nverts[is.finite(nverts)]
+    # Circular spots have many vertices, while square bins have 5
+    if (length(nverts) && stats::median(nverts) > 5L) {
+        2 * sqrt(stats::median(areas) / pi)
+    } else {
+        sqrt(stats::median(areas))
+    }
+}
+
+.sfe_assay_to_seurat <- function(se) {
+    mats <- SummarizedExperiment::assays(se)
+    nm <- names(mats)
+    if (is.null(nm)) nm <- rep("", length(mats))
+    nm[!nzchar(nm)] <- paste0("assay", which(!nzchar(nm)))
+    pick <- function(candidates) {
+        for (cand in candidates) {
+            i <- which(nm == cand)
+            if (length(i)) return(mats[[i[1L]]])
+        }
+        NULL
+    }
+    counts <- pick("counts")
+    data <- pick(c("logcounts", "data"))
+    scale_data <- pick(c("scaledata", "scale.data"))
+    if (!is.null(data) && "logcounts" %in% nm && "data" %in% nm)
+        warning("Both 'logcounts' and 'data' are present; using 'logcounts' as ",
+                "the Seurat 'data' layer.")
+    if (is.null(counts) && is.null(data)) counts <- mats[[1L]]
+    if (is.null(counts) && is.null(data))
+        stop("The assay has no 'counts' or 'data' layer.")
+
+    seurat_v5 <- utils::packageVersion("SeuratObject") >= "5.0.0"
+    if (seurat_v5) {
+        args <- list()
+        if (!is.null(counts)) args$counts <- counts
+        if (!is.null(data)) args$data <- data
+        a <- do.call(SeuratObject::CreateAssay5Object, args)
+        if (!is.null(scale_data))
+            SeuratObject::LayerData(a, layer = "scale.data") <- scale_data
+        other <- setdiff(nm, c("counts", "logcounts", "data", "scaledata", "scale.data"))
+        for (o in other) SeuratObject::LayerData(a, layer = o) <- mats[[which(nm == o)[1L]]]
+    } else {
+        a <- SeuratObject::CreateAssayObject(counts = counts %||% data)
+        if (!is.null(counts) && !is.null(data))
+            a <- SeuratObject::SetAssayData(a, slot = "data", new.data = data)
+        if (!is.null(scale_data))
+            a <- SeuratObject::SetAssayData(a, slot = "scale.data", new.data = scale_data)
+        other <- setdiff(nm, c("counts", "logcounts", "data", "scaledata", "scale.data"))
+        if (length(other))
+            warning("Only 'counts', 'data' and 'scale.data' can be stored in ",
+                    "Seurat v4 assays; dropped: ", paste(other, collapse = ", "))
+    }
+    rd <- SummarizedExperiment::rowData(se)
+    if (ncol(rd))
+        a <- SeuratObject::AddMetaData(a, metadata = as.data.frame(rd))
+    a
+}
+
+.sfe_transform_df <- function(df, bbox_ref, flip) {
+    if (is.null(bbox_ref) || !nrow(df)) return(df)
+    df$x <- df$x - bbox_ref[["xmin"]]
+    df$y <- if (identical(flip, "geometry")) {
+        bbox_ref[["ymax"]] - df$y
+    } else {
+        df$y - bbox_ref[["ymin"]]
+    }
+    df
+}
+
+.sfe_geom_ids <- function(g, cells = NULL) {
+    ids <- rownames(g)
+    if (is.null(ids) || !length(ids)) ids <- as.character(seq_len(nrow(g)))
+    if (!is.null(cells)) {
+        if (!any(ids %in% cells) && length(cells) == nrow(g)) ids <- cells
+        keep <- ids %in% cells
+        g <- g[keep, , drop = FALSE]
+        ids <- ids[keep]
+    }
+    list(g = g, ids = ids)
+}
+
+.sfe_centroid_df <- function(g, cells = NULL) {
+    if (!inherits(g, "sf") || !nrow(g)) return(NULL)
+    tmp <- .sfe_geom_ids(g, cells)
+    g <- tmp$g
+    ids <- tmp$ids
+    if (!nrow(g)) return(NULL)
+    geom <- sf::st_geometry(g)
+    keep <- !sf::st_is_empty(geom)
+    if (!any(keep)) return(NULL)
+    g <- g[keep, , drop = FALSE]
+    ids <- ids[keep]
+    geom <- sf::st_geometry(g)
+    cent <- tryCatch(
+        suppressWarnings(sf::st_centroid(geom)),
+        error = function(e) NULL
+    )
+    if (is.null(cent)) return(NULL)
+    xy <- sf::st_coordinates(cent)
+    df <- data.frame(
+        x = xy[, 1L], y = xy[, 2L], cell = ids,
+        row.names = ids, stringsAsFactors = FALSE
+    )
+    df[is.finite(df$x) & is.finite(df$y), , drop = FALSE]
+}
+
+.sfe_segmentation_df <- function(g, cells = NULL) {
+    if (!inherits(g, "sf") || !nrow(g)) return(NULL)
+    tmp <- .sfe_geom_ids(g, cells)
+    g <- tmp$g
+    ids <- tmp$ids
+    if (!nrow(g)) return(NULL)
+    geom <- sf::st_geometry(g)
+    keep <- !sf::st_is_empty(geom)
+    if (!any(keep)) return(NULL)
+    g <- g[keep, , drop = FALSE]
+    ids <- ids[keep]
+    g$.sfe_cell <- ids
+    g <- tryCatch(
+        suppressWarnings(sf::st_cast(g, "POLYGON", warn = FALSE)),
+        error = function(e) NULL
+    )
+    if (is.null(g) || !nrow(g)) return(NULL)
+    # Seurat stores one polygon per cell. For multipolygons, keep the largest.
+    if (anyDuplicated(g$.sfe_cell)) {
+        areas <- tryCatch(as.numeric(sf::st_area(g)), error = function(e) rep(NA_real_, nrow(g)))
+        ord <- order(g$.sfe_cell, -areas)
+        g <- g[ord, , drop = FALSE]
+        g <- g[!duplicated(g$.sfe_cell), , drop = FALSE]
+    }
+    coords <- sf::st_coordinates(g)
+    if (!"L1" %in% colnames(coords)) return(NULL)
+    # For POLYGON geometries, L1 indexes rings and the last L column indexes
+    # features. Keep the outer ring (L1 == 1) of each feature.
+    l_cols <- setdiff(colnames(coords), c("X", "Y"))
+    feature_col <- l_cols[length(l_cols)]
+    coords <- coords[coords[, "L1"] == 1L, , drop = FALSE]
+    data.frame(
+        x = coords[, "X"], y = coords[, "Y"],
+        cell = g$.sfe_cell[as.integer(coords[, feature_col])],
+        stringsAsFactors = FALSE
+    )
+}
+
+.sfe_molecules_df <- function(g, bbox_ref, flip) {
+    if (!inherits(g, "sf") || !nrow(g)) return(NULL)
+    gt <- unique(as.character(sf::st_geometry_type(g)))
+    if (!all(gt %in% c("POINT", "MULTIPOINT"))) return(NULL)
+    ids <- rownames(g)
+    if (is.null(ids)) ids <- as.character(seq_len(nrow(g)))
+    # Transcript geometries usually have rownames set to the gene, but prefer
+    # an explicit gene column when present.
+    gene_ids <- ids
+    for (col in c("gene", "feature_name", "target")) {
+        if (col %in% colnames(g)) {
+            gene_ids <- as.character(g[[col]])
+            break
+        }
+    }
+    coords <- sf::st_coordinates(g)
+    if (!"L1" %in% colnames(coords)) coords <- cbind(coords, L1 = seq_len(nrow(coords)))
+    df <- data.frame(
+        x = coords[, "X"], y = coords[, "Y"],
+        gene = gene_ids[coords[, "L1"]], stringsAsFactors = FALSE
+    )
+    keep <- is.finite(df$x) & is.finite(df$y) &
+        !is.na(df$gene) & nzchar(df$gene)
+    df <- df[keep, , drop = FALSE]
+    if (!nrow(df)) return(NULL)
+    .sfe_transform_df(df, bbox_ref, flip)
+}
+
+.sfe_to_seu <- function(x, assay = NULL,
+                        project = "SpatialFeatureExperiment",
+                        image = TRUE, molecules = TRUE,
+                        flip = c("geometry", "none"),
+                        image_scalefactors = c("lowres", "hires"),
+                        verbose = TRUE) {
+    check_installed(c("Seurat", "SeuratObject"))
+    requireNamespace("Seurat", quietly = TRUE)
+    requireNamespace("SeuratObject", quietly = TRUE)
+    flip <- match.arg(flip)
+    image_scalefactors <- match.arg(image_scalefactors)
+
+    assay_names <- SummarizedExperiment::assayNames(x)
+    if (!length(assay_names)) stop("The SFE object has no assays.")
+    main <- assay %||% SingleCellExperiment::mainExpName(x)
+    if (is.null(main) || !nzchar(main)) main <- "RNA"
+    if (main %in% SingleCellExperiment::altExpNames(x)) {
+        warning("The requested assay name '", main, "' is used by an alternative ",
+                "experiment; using 'RNA' for the main assay.")
+        main <- "RNA"
+    }
+    if (verbose)
+        message(">>> Converting SFE to Seurat; main assay: ", main)
+
+    a_main <- .sfe_assay_to_seurat(x)
+    meta <- as.data.frame(SummarizedExperiment::colData(x))
+    obj <- SeuratObject::CreateSeuratObject(
+        counts = a_main, assay = main, meta.data = meta, project = project
+    )
+
+    # Alternative experiments -> additional Seurat assays
+    for (an in SingleCellExperiment::altExpNames(x)) {
+        if (identical(an, main)) next
+        alt <- SingleCellExperiment::altExp(x, an)
+        if (!setequal(colnames(alt), colnames(obj))) {
+            warning("Cells in alternative experiment '", an, "' do not match the ",
+                    "main experiment; skipping.")
+            next
+        }
+        if (!identical(colnames(alt), colnames(obj)))
+            alt <- alt[, colnames(obj)]
+        if (verbose) message(">>> Adding alternative experiment as assay: ", an)
+        obj[[an]] <- .sfe_assay_to_seurat(alt)
+    }
+
+    # Reduced dimensions
+    for (dr in SingleCellExperiment::reducedDimNames(x)) {
+        rdim <- SingleCellExperiment::reducedDim(x, dr)
+        attrs <- attributes(rdim)
+        emb <- as.matrix(rdim)
+        if (is.null(rownames(emb))) rownames(emb) <- colnames(x)
+        common <- intersect(colnames(obj), rownames(emb))
+        if (!length(common)) {
+            warning("Reduced dimension '", dr, "' has no cells in common with the ",
+                    "Seurat object; skipping.")
+            next
+        }
+        emb <- emb[common, , drop = FALSE]
+        key <- .sfe_dr_key(emb, dr)
+        dr_args <- list(
+            embeddings = emb, assay = main, key = key
+        )
+        if (!is.null(attrs$rotation)) {
+            loadings <- as.matrix(attrs$rotation)
+            if (is.null(rownames(loadings)))
+                rownames(loadings) <- rownames(x)
+            dr_args$loadings <- loadings
+        }
+        if (!is.null(attrs$varExplained))
+            dr_args$stdev <- sqrt(attrs$varExplained)
+        dr_misc <- list()
+        for (a in c("varExplained", "percentVar"))
+            if (!is.null(attrs[[a]])) dr_misc[[a]] <- attrs[[a]]
+        if (length(dr_misc)) dr_args$misc <- dr_misc
+        dr_name <- tolower(dr)
+        if (verbose) message(">>> Adding reduced dimension: ", dr_name)
+        obj[[dr_name]] <- do.call(SeuratObject::CreateDimReducObject, dr_args)
+    }
+
+    # Fields of view and images
+    samples <- as.character(sampleIDs(x))
+    cg_names <- colGeometryNames(x)
+    rg_names <- rowGeometryNames(x)
+    img_df_all <- SpatialExperiment::imgData(x)
+    used_keys <- character()
+
+    for (s in samples) {
+        cells_s <- rownames(meta)[as.character(meta$sample_id) == s]
+        if (!length(cells_s)) next
+        if (verbose) message(">>> Building FOV for sample: ", s)
+
+        geoms <- list()
+        for (nm in cg_names) {
+            g <- tryCatch(
+                colGeometry(x, nm, sample_id = s, withDimnames = TRUE),
+                error = function(e) NULL
+            )
+            if (is.null(g) || !nrow(g)) next
+            if (!inherits(g, "sf"))
+                g <- tryCatch(sf::st_as_sf(g), error = function(e) NULL)
+            if (is.null(g) || !nrow(g)) next
+            geoms[[nm]] <- g
+        }
+
+        sc <- tryCatch(SpatialExperiment::spatialCoords(x), error = function(e) NULL)
+        if (!is.null(sc) && nrow(sc)) {
+            if (!is.null(rownames(sc))) {
+                sc <- sc[rownames(sc) %in% cells_s, , drop = FALSE]
+            } else if (length(cells_s) == nrow(sc)) {
+                rownames(sc) <- cells_s
+            }
+            if (!nrow(sc)) sc <- NULL
+        }
+
+        img_arr <- NULL
+        img_ext <- NULL
+        selected_img <- NULL
+        img_df <- img_df_all[as.character(img_df_all$sample_id) == s, , drop = FALSE]
+        if (isTRUE(image) && nrow(img_df)) {
+            ids <- as.character(img_df$image_id)
+            idx <- c(match(image_scalefactors, ids), seq_along(ids))
+            idx <- unique(idx[!is.na(idx)])
+            for (j in idx) {
+                arr <- tryCatch(.sfe_img_to_array(img_df$data[[j]]),
+                                error = function(e) NULL)
+                e <- tryCatch(.sfe_img_extent(img_df$data[[j]]),
+                              error = function(e) NULL)
+                if (!is.null(arr) && !is.null(e)) {
+                    img_arr <- arr
+                    img_ext <- e
+                    selected_img <- j
+                    break
+                }
+            }
+            if (is.null(img_arr) && verbose)
+                message(">>> No usable image found for sample ", s,
+                        "; creating an FOV without an image.")
+        }
+
+        # When there is an image, its extent defines the coordinate system so
+        # that the image aligns with the geometries. Otherwise use the
+        # combined bounding box of the sample's geometries.
+        if (!is.null(img_ext)) {
+            bbox_ref <- img_ext
+        } else {
+            bbox_ref <- tryCatch(
+                bbox(x, sample_id = s, include_images = FALSE, include_row = FALSE),
+                error = function(e) NULL
+            )
+            if (is.null(bbox_ref) || any(!is.finite(bbox_ref))) {
+                if (!is.null(sc) && nrow(sc)) {
+                    bbox_ref <- c(
+                        xmin = min(sc[, 1L], na.rm = TRUE),
+                        ymin = min(sc[, 2L], na.rm = TRUE),
+                        xmax = max(sc[, 1L], na.rm = TRUE),
+                        ymax = max(sc[, 2L], na.rm = TRUE)
+                    )
+                } else {
+                    bbox_ref <- NULL
+                }
+            }
+        }
+        if (is.null(bbox_ref)) {
+            warning("Sample '", s, "' has no geometries or spatial coordinates; ",
+                    "skipping it.")
+            next
+        }
+
+        bounds <- list()
+        spot_g <- NULL
+        poly_geoms <- list()
+        point_geoms <- list()
+        for (nm in names(geoms)) {
+            gt <- unique(as.character(sf::st_geometry_type(geoms[[nm]])))
+            if (any(gt %in% c("POLYGON", "MULTIPOLYGON"))) {
+                poly_geoms[[nm]] <- geoms[[nm]]
+            } else if (any(gt %in% c("POINT", "MULTIPOINT"))) {
+                point_geoms[[nm]] <- geoms[[nm]]
+            }
+        }
+
+        used_geoms <- character()
+        for (nm in names(poly_geoms)) {
+            bname <- if (nm %in% c("spotPoly", "cellSeg")) "segmentation" else nm
+            if (bname %in% names(bounds)) bname <- nm
+            df <- .sfe_segmentation_df(poly_geoms[[nm]], cells_s)
+            if (is.null(df) || !nrow(df)) next
+            df <- .sfe_transform_df(df, bbox_ref, flip)
+            seg <- tryCatch(
+                SeuratObject::CreateSegmentation(df, compact = FALSE),
+                error = function(e) {
+                    warning("Could not convert geometry '", nm,
+                            "' to a Seurat segmentation: ", conditionMessage(e))
+                    NULL
+                }
+            )
+            if (!is.null(seg)) {
+                bounds[[bname]] <- seg
+                used_geoms <- c(used_geoms, nm)
+                if (nm == "spotPoly" || is.null(spot_g))
+                    spot_g <- poly_geoms[[nm]]
+            }
+        }
+
+        cent_set <- FALSE
+        for (nm in names(point_geoms)) {
+            bname <- if (nm == "centroids" || !cent_set) "centroids" else nm
+            if (bname %in% names(bounds)) bname <- nm
+            df <- .sfe_centroid_df(point_geoms[[nm]], cells_s)
+            if (is.null(df) || !nrow(df)) next
+            df <- .sfe_transform_df(df, bbox_ref, flip)
+            cent <- tryCatch(SeuratObject::CreateCentroids(df),
+                             error = function(e) NULL)
+            if (!is.null(cent)) {
+                bounds[[bname]] <- cent
+                used_geoms <- c(used_geoms, nm)
+                cent_set <- TRUE
+            }
+        }
+
+        if (!cent_set) {
+            pg <- if (!is.null(geoms[["spotPoly"]])) {
+                geoms[["spotPoly"]]
+            } else if (!is.null(geoms[["cellSeg"]])) {
+                geoms[["cellSeg"]]
+            } else if (length(poly_geoms)) {
+                poly_geoms[[1L]]
+            } else NULL
+            if (!is.null(pg)) {
+                df <- .sfe_centroid_df(pg, cells_s)
+                if (!is.null(df) && nrow(df)) {
+                    df <- .sfe_transform_df(df, bbox_ref, flip)
+                    cent <- tryCatch(SeuratObject::CreateCentroids(df),
+                                     error = function(e) NULL)
+                    if (!is.null(cent)) bounds[["centroids"]] <- cent
+                }
+            }
+        }
+
+        if (!length(bounds)) {
+            if (is.null(sc)) {
+                warning("Sample '", s, "' has no usable spatial geometries; skipping.")
+                next
+            }
+            df <- data.frame(
+                x = sc[, 1L], y = sc[, 2L], cell = rownames(sc),
+                row.names = rownames(sc), stringsAsFactors = FALSE
+            )
+            df <- .sfe_transform_df(df, bbox_ref, flip)
+            bounds <- list(centroids = SeuratObject::CreateCentroids(df))
+        }
+        if ("centroids" %in% names(bounds)) {
+            bounds <- c(
+                bounds["centroids"],
+                bounds[setdiff(names(bounds), "centroids")]
+            )
+        }
+
+        mols_df <- NULL
+        used_row_geoms <- character()
+        if (isTRUE(molecules)) {
+            for (nm in rg_names) {
+                g <- tryCatch(
+                    rowGeometry(x, nm, sample_id = s, withDimnames = TRUE),
+                    error = function(e) NULL
+                )
+                if (is.null(g) || !nrow(g)) next
+                df <- .sfe_molecules_df(g, bbox_ref, flip)
+                if (!is.null(df) && nrow(df)) {
+                    mols_df <- df
+                    used_row_geoms <- nm
+                    break
+                }
+            }
+        }
+
+        fov_misc <- list()
+        unused <- setdiff(names(geoms), used_geoms)
+        if (length(unused)) fov_misc$geometries <- geoms[unused]
+        if (length(used_row_geoms))
+            fov_misc$molecules_from <- used_row_geoms
+        if (nrow(img_df))
+            fov_misc$images <- as.character(img_df$image_id)
+
+        key <- .sfe_img_key(s, used_keys)
+        used_keys <- c(used_keys, key)
+
+        if (!is.null(img_arr)) {
+            spot <- if (!is.null(spot_g)) .sfe_spot_diameter(spot_g) else NULL
+            if (is.null(spot) || !is.finite(spot) || spot <= 0) spot <- 1
+            lowres <- hires <- NULL
+            for (j in seq_len(nrow(img_df))) {
+                e <- tryCatch(.sfe_img_extent(img_df$data[[j]]),
+                              error = function(e) NULL)
+                if (is.null(e)) next
+                sc_j <- .sfe_img_scale(img_df$data[[j]], e)
+                if (is.null(sc_j)) next
+                id <- as.character(img_df$image_id[j])
+                if (id == "lowres") lowres <- sc_j
+                if (id == "hires") hires <- sc_j
+            }
+            selected_scale <- .sfe_img_scale(img_df$data[[selected_img]], img_ext)
+            if (is.null(lowres)) lowres <- selected_scale
+            if (is.null(hires)) hires <- selected_scale
+            if (is.null(lowres)) lowres <- 1
+            if (is.null(hires)) hires <- lowres
+            sfacs <- Seurat::scalefactors(
+                spot = spot, fiducial = 1, hires = hires, lowres = lowres
+            )
+            mols <- if (!is.null(mols_df)) {
+                list(molecules = SeuratObject::CreateMolecules(mols_df))
+            } else {
+                list()
+            }
+            fov <- methods::new(
+                "VisiumV2",
+                image = img_arr,
+                scale.factors = sfacs,
+                molecules = mols,
+                boundaries = bounds,
+                coords_x_orientation = "horizontal",
+                assay = main,
+                key = key,
+                misc = fov_misc
+            )
+        } else {
+            fov <- SeuratObject::CreateFOV(
+                coords = bounds,
+                molecules = mols_df,
+                assay = main,
+                key = key,
+                misc = fov_misc
+            )
+        }
+        obj[[s]] <- fov
+    }
+
+    md <- int_metadata(x)
+    sfe_misc <- list(
+        unit = md$unit,
+        version = md$version,
+        SFE_version = md$SFE_version,
+        samples = samples
+    )
+    if (!is.null(md$annotGeometries)) sfe_misc$annotGeometries <- md$annotGeometries
+    if (!is.null(md$spatialGraphs)) sfe_misc$spatialGraphs <- md$spatialGraphs
+    if (is.null(obj@misc)) obj@misc <- list()
+    obj@misc[["SFE"]] <- sfe_misc
+
+    obj
+}
+
+#' Convert a SpatialFeatureExperiment to a Seurat object
+#'
+#' Convert a \code{SpatialFeatureExperiment} object to a Seurat v5/v6 object,
+#' preserving the spatial information. The main experiment becomes the Seurat
+#' object's default assay, alternative experiments become additional assays,
+#' column geometries become fields of view (FOVs) with
+#' \code{\link[SeuratObject:CreateFOV]{Centroids}} and
+#' \code{\link[SeuratObject:CreateFOV]{Segmentation}} boundaries, transcript
+#' geometries become molecules, and images are stored in \code{VisiumV2}
+#' objects. Reduced dimensions and feature metadata are also transferred.
+#' Annotation geometries and spatial graphs are kept in the Seurat object's
+#' \code{misc} slot, along with the SFE unit and version information. Unused
+#' column geometries are also kept in the \code{misc} slot of their FOV.
+#'
+#' @param x A \code{SpatialFeatureExperiment} object.
+#' @param assay A character scalar giving the name of the Seurat assay. Defaults
+#'   to \code{mainExpName(x)}, or \code{"RNA"} if that is not set.
+#' @param project Project name for the Seurat object.
+#' @param image Logical, whether to add images to the Seurat object. If images
+#'   are present, one \code{VisiumV2} object is created per sample. Otherwise a
+#'   plain \code{FOV} is used.
+#' @param molecules Logical, whether to convert row geometries (such as
+#'   \code{txSpots}) to FOV molecules.
+#' @param flip Whether to flip the y coordinates. \code{"geometry"} (the
+#'   default) flips the y axis so that geometries read with
+#'   \code{flip = "geometry"} align with the image, whose origin is at the top
+#'   left. Use \code{"none"} if the geometries are already in image
+#'   coordinates. Coordinates are always translated so that their bounding box
+#'   starts at zero; when images are present, the image extent is used as the
+#'   bounding box.
+#' @param image_scalefactors Which image to store in the \code{VisiumV2}
+#'   object, \code{"lowres"} or \code{"hires"}. Ignored when \code{image = FALSE}.
+#' @param verbose Logical, whether to print progress messages.
+#' @return A \code{Seurat} object.
+#' @name toSeurat
+#' @aliases toSeurat as.Seurat.SpatialFeatureExperiment
+#' @seealso \code{\link{toSpatialFeatureExperiment}}
+#' @concept SpatialFeatureExperiment class
+#' @examples
+#' \donttest{
+#' library(SFEData)
+#' sfe <- McKellarMuscleData("small")
+#' seu <- toSeurat(sfe)
+#' }
+#' @export
+setMethod(
+    "toSeurat", "SpatialFeatureExperiment",
+    function(x, assay = NULL, project = "SpatialFeatureExperiment",
+             image = TRUE, molecules = TRUE, flip = c("geometry", "none"),
+             image_scalefactors = c("lowres", "hires"), verbose = TRUE) {
+        .sfe_to_seu(
+            x, assay = assay, project = project, image = image,
+            molecules = molecules, flip = flip,
+            image_scalefactors = image_scalefactors, verbose = verbose
+        )
+    }
+)
+
+#' @rdname toSeurat
+#' @exportS3Method SeuratObject::as.Seurat
+as.Seurat.SpatialFeatureExperiment <- function(x, ...) toSeurat(x, ...)

@@ -91,6 +91,12 @@ setGeneric(
     function(x, ...) standardGeneric("toSpatialFeatureExperiment")
 )
 
+#' @export
+setGeneric(
+    "toSeurat",
+    function(x, ...) standardGeneric("toSeurat")
+)
+
 # Spatial graphs--------
 #' @export
 setGeneric(

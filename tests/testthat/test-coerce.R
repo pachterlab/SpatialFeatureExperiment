@@ -104,3 +104,109 @@ test_that("Convert SPE to SFE, when the SPE has BioFormatsImage", {
     sfe2 <- toSpatialFeatureExperiment(spe)
     expect_s4_class(getImg(sfe2), "BioFormatsImage")
 })
+
+test_that("Convert SFE to Seurat, FOV without image", {
+    skip_if_not_installed("Seurat")
+    skip_if_not_installed("SeuratObject")
+    sfe <- McKellarMuscleData("small")
+    seu <- toSeurat(sfe, verbose = FALSE)
+
+    expect_s4_class(seu, "Seurat")
+    expect_equal(colnames(seu), colnames(sfe))
+    expect_equal(SeuratObject::DefaultAssay(seu), "RNA")
+
+    images <- SeuratObject::Images(seu)
+    expect_length(images, 1L)
+    fov <- seu[[images]]
+    expect_s4_class(fov, "FOV")
+    expect_false(methods::is(fov, "VisiumV2"))
+    expect_true(all(c("centroids", "segmentation") %in%
+                        SeuratObject::Boundaries(fov)))
+
+    coords <- SeuratObject::GetTissueCoordinates(fov, which = "centroids")
+    expect_setequal(coords$cell, colnames(sfe))
+    expect_true(all(is.finite(coords$x) & is.finite(coords$y)))
+
+    seg <- SeuratObject::GetTissueCoordinates(fov, which = "segmentation")
+    expect_setequal(unique(seg$cell), colnames(sfe))
+
+    expect_equal(seu@misc$SFE$unit, unit(sfe))
+    expect_equal(names(seu@misc$SFE$annotGeometries),
+                 annotGeometryNames(sfe))
+    expect_false(is.null(seu@misc$SFE$spatialGraphs))
+
+    # S3 coercion method
+    seu2 <- SeuratObject::as.Seurat(sfe, verbose = FALSE)
+    expect_s4_class(seu2, "Seurat")
+    expect_equal(colnames(seu2), colnames(seu))
+})
+
+test_that("Convert SFE to Seurat, VisiumV2 with image", {
+    skip_if_not_installed("Seurat")
+    skip_if_not_installed("SeuratObject")
+    sfe <- read10xVisiumSFE(dirs = "ob", data = "filtered",
+                            images = c("lowres", "hires"), unit = "micron",
+                            flip = "geometry", add_centroids = TRUE)
+    seu <- toSeurat(sfe, image_scalefactors = "lowres", verbose = FALSE)
+
+    fov <- seu[[SeuratObject::Images(seu)[1]]]
+    expect_s4_class(fov, "VisiumV2")
+    expect_equal(SeuratObject::Boundaries(fov)[1], "centroids")
+
+    img <- methods::slot(fov, "image")
+    expect_equal(dim(img), c(600L, 600L, 3L))
+    img_sfe <- terra::as.array(getImg(sfe, image_id = "lowres")) / 255
+    expect_equal(unname(img), unname(img_sfe))
+
+    sf <- Seurat::ScaleFactors(fov)
+    expect_true(all(c("spot", "fiducial", "lowres", "hires") %in% names(sf)))
+    expect_gt(SeuratObject::Radius(fov), 0)
+
+    # Coordinates should be in image pixels after applying the scale factor
+    e <- as.vector(ext(getImg(sfe, image_id = "lowres")))
+    names(e) <- c("xmin", "xmax", "ymin", "ymax")
+    cents <- colGeometry(sfe, "centroids")
+    xy <- st_coordinates(cents)
+    rownames(xy) <- rownames(cents)
+    coords <- SeuratObject::GetTissueCoordinates(
+        fov, scale = "lowres", which = "centroids"
+    )
+    coords <- coords[match(rownames(xy), coords$cell), ]
+    expect_equal(unname(coords$x),
+                 unname((xy[, 1L] - e[["xmin"]]) * sf[["lowres"]]),
+                 tolerance = 1e-8)
+    expect_equal(unname(coords$y),
+                 unname((e[["ymax"]] - xy[, 2L]) * sf[["lowres"]]),
+                 tolerance = 1e-8)
+    expect_true(all(coords$x >= 0 & coords$x <= dim(img)[2L]))
+    expect_true(all(coords$y >= 0 & coords$y <= dim(img)[1L]))
+
+    # Images can be omitted, in which case a plain FOV is created
+    seu2 <- toSeurat(sfe, image = FALSE, verbose = FALSE)
+    expect_s4_class(seu2[[SeuratObject::Images(seu2)[1]]], "FOV")
+    expect_false(methods::is(seu2[[SeuratObject::Images(seu2)[1]]],
+                             "VisiumV2"))
+})
+
+test_that("Convert SFE to Seurat, reduced dimensions and altExps", {
+    skip_if_not_installed("Seurat")
+    skip_if_not_installed("SeuratObject")
+    sfe <- McKellarMuscleData("small")
+    emb <- matrix(rnorm(ncol(sfe) * 3L), ncol = 3L,
+                  dimnames = list(colnames(sfe), paste0("PC", 1:3)))
+    attr(emb, "varExplained") <- c(10, 8, 6)
+    reducedDim(sfe, "PCA") <- emb
+    altExp(sfe, "spike") <- SingleCellExperiment(
+        assays = list(counts = counts(sfe)[1:5, ])
+    )
+    rowData(sfe)$foo <- seq_len(nrow(sfe))
+
+    seu <- toSeurat(sfe, image = FALSE, verbose = FALSE)
+    expect_true("pca" %in% SeuratObject::Reductions(seu))
+    expect_equal(colnames(SeuratObject::Embeddings(seu[["pca"]])),
+                 c("PC_1", "PC_2", "PC_3"))
+    expect_true("spike" %in% SeuratObject::Assays(seu))
+    expect_equal(colnames(seu[["spike"]]), colnames(seu))
+    expect_true("foo" %in% colnames(seu[[SeuratObject::DefaultAssay(seu)]][[]]))
+    expect_equal(slot(seu[["pca"]], "stdev"), sqrt(c(10, 8, 6)))
+})
