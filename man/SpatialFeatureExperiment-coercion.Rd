@@ -92,7 +92,9 @@ diameter must be in the same unit as the coordinates in the *Geometry
 arguments. Ignored for geometries that are not POINT or MULTIPOINT.}
 
 \item{unit}{Default unit is \code{"micron"}. However for Visium one can
-choose between \code{"micron"} or \code{"full_res_image_pixel"}.}
+choose between \code{"micron"} or \code{"full_res_image_pixel"}. When
+coercing from a Seurat object created by \code{toSeurat()}, the unit
+recorded in the Seurat object is used when this argument is \code{NULL}.}
 
 \item{flip_geometry}{Logical, whether to flip \code{spatialCoords(x)} to
 align with image, because geometries have (0,0) at the bottom left when
@@ -143,7 +145,9 @@ it's GeoTIFF.}
 
 \item{image_scalefactors}{A \code{character}, choose between "lowres" or
 "hires". Only for 10X Visium, image scaling factors are from
-\code{scalefactors_json.json} file.}
+\code{scalefactors_json.json} file. When coercing from a Seurat object, the
+image stored in the Seurat object is transferred, and this argument
+selects the matching scale factor from the object.}
 
 \item{BPPARAM}{Deprecated when coercing from \code{SpatialExperiment}, but is
 used when coercing from \code{Seurat} object.}
@@ -164,7 +168,9 @@ geometries can also be converted; the coordinates in the \code{spatialCoords}
 field will be used to make POINT geometries named "centroids" to add to
 \code{colGeometries}. The geometries can also be supplied separately when
 using \code{toSpatialFeatureExperiment}. Images are converted to
-\code{SpatRaster}.
+\code{SpatRaster} (or a \code{SpatRasterImage} in \code{imgData}). When
+coercing from a Seurat object, images stored in \code{VisiumV1} and
+\code{VisiumV2} FOVs are transferred to \code{imgData}.
 }
 \examples{
 library(VisiumIO)

@@ -101,7 +101,9 @@
 #' field will be used to make POINT geometries named "centroids" to add to
 #' \code{colGeometries}. The geometries can also be supplied separately when
 #' using \code{toSpatialFeatureExperiment}. Images are converted to
-#' \code{SpatRaster}.
+#' \code{SpatRaster} (or a \code{SpatRasterImage} in \code{imgData}). When
+#' coercing from a Seurat object, images stored in \code{VisiumV1} and
+#' \code{VisiumV2} FOVs are transferred to \code{imgData}.
 #'
 #' @inheritParams SpatialFeatureExperiment
 #' @inheritParams SpatialExperiment::toSpatialExperiment
@@ -110,9 +112,13 @@
 #'   a \code{SpatialFeatureExperiment} object.
 #' @param image_scalefactors A \code{character}, choose between "lowres" or
 #'   "hires". Only for 10X Visium, image scaling factors are from
-#'   `scalefactors_json.json` file.
+#'   `scalefactors_json.json` file. When coercing from a Seurat object, the
+#'   image stored in the Seurat object is transferred, and this argument
+#'   selects the matching scale factor from the object.
 #' @param unit Default unit is \code{"micron"}. However for Visium one can
-#'   choose between \code{"micron"} or \code{"full_res_image_pixel"}.
+#'   choose between \code{"micron"} or \code{"full_res_image_pixel"}. When
+#'   coercing from a Seurat object created by \code{toSeurat()}, the unit
+#'   recorded in the Seurat object is used when this argument is \code{NULL}.
 #' @param BPPARAM Deprecated when coercing from \code{SpatialExperiment}, but is
 #'   used when coercing from \code{Seurat} object.
 #' @param flip_geometry Logical, whether to flip \code{spatialCoords(x)} to
@@ -286,6 +292,131 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
     }
 }
 
+# Convert the in-memory image of a Seurat spatial object to an imgData row for
+# an SFE object. Seurat only stores images as arrays in VisiumV1/VisiumV2
+# objects, so large images have already been loaded by Seurat at this point.
+.seu_img_to_imgData <- function(fov_seu, sample_id, scale_fct = 1,
+                                image_scalefactors = "lowres",
+                                flip = c("geometry", "image", "none"),
+                                image_id = NULL) {
+    flip <- match.arg(flip)
+    if (!"image" %in% slotNames(fov_seu)) return(NULL)
+    img <- methods::slot(fov_seu, "image")
+    if (is.null(img)) return(NULL)
+
+    r <- if (inherits(img, "SpatRaster")) {
+        img
+    } else if (inherits(img, "ExtImage")) {
+        arr <- as.array(img)
+        if (length(dim(arr)) == 3L) arr <- aperm(arr, c(2L, 1L, 3L))
+        terra::rast(arr)
+    } else if (is.character(img) && length(img) == 1L) {
+        tryCatch(terra::rast(img), error = function(e) NULL)
+    } else if (is.array(img) || is.matrix(img)) {
+        terra::rast(img)
+    } else {
+        NULL
+    }
+    if (is.null(r)) {
+        warning("Cannot convert the image in the Seurat object to a ",
+                "SpatRaster; the image was not transferred.", call. = FALSE)
+        return(NULL)
+    }
+
+    # Image scale factors in Seurat are image pixels per coordinate unit.
+    sf <- if ("scale.factors" %in% slotNames(fov_seu)) {
+        methods::slot(fov_seu, "scale.factors")
+    } else {
+        NULL
+    }
+    sf <- if (is.null(sf)) NULL else unlist(sf)
+    scale_img <- NULL
+    if (!is.null(sf) && length(sf)) {
+        if (image_scalefactors %in% names(sf)) {
+            scale_img <- sf[[image_scalefactors]]
+        } else {
+            nm_use <- if (length(names(sf))) names(sf)[1L] else 1L
+            warning("Image scale factor '", image_scalefactors,
+                    "' was not found in the Seurat object; using '",
+                    nm_use, "'.", call. = FALSE)
+            scale_img <- sf[[1L]]
+        }
+    }
+    if (is.null(scale_img) || !is.finite(scale_img) || scale_img <= 0)
+        scale_img <- 1
+    # Convert from Seurat coordinate units to SFE coordinate units.
+    if (!is.numeric(scale_fct) || length(scale_fct) != 1L ||
+        !is.finite(scale_fct) || scale_fct <= 0)
+        scale_fct <- 1
+    scale_img <- scale_img / scale_fct
+    if (!is.finite(scale_img) || scale_img <= 0) scale_img <- 1
+
+    misc <- tryCatch(methods::slot(fov_seu, "misc"),
+                     error = function(e) NULL)
+    if (is.null(image_id)) {
+        image_id <- misc$image_id
+        if (is.null(image_id) && length(misc$images))
+            image_id <- misc$images[1L]
+        if (is.null(image_id) && !is.null(sf) &&
+            image_scalefactors %in% names(sf))
+            image_id <- image_scalefactors
+        if (is.null(image_id)) image_id <- "image"
+    }
+    image_id <- as.character(image_id)[1L]
+
+    if (identical(flip, "image"))
+        r <- terra::flip(r, direction = "vertical")
+
+    # With flip = "geometry", coordinates are negated, so the image extent is
+    # negative in y. With "image", the image is mirrored and coordinates are
+    # left alone. With "none", both are left as they are.
+    width <- terra::ncol(r) / scale_img
+    height <- terra::nrow(r) / scale_img
+    ymax <- if (identical(flip, "geometry")) 0 else height
+    ymin <- ymax - height
+    terra::ext(r) <- c(0, width, ymin, ymax)
+
+    # Seurat stores coordinates in image pixel space. If the image and the
+    # coordinates do not overlap at all (for instance when a thumbnail was
+    # saved with scale factors from the full resolution image), the image
+    # cannot be aligned and is skipped.
+    coords <- NULL
+    cd <- tryCatch(methods::slot(fov_seu, "coordinates"),
+                   error = function(e) NULL)
+    if (!is.null(cd) && all(c("imagerow", "imagecol") %in% colnames(cd))) {
+        coords <- cbind(cd$imagecol, cd$imagerow)
+    } else {
+        cent <- tryCatch(fov_seu[["centroids"]], error = function(e) NULL)
+        cc <- if (is.null(cent)) NULL else
+            tryCatch(methods::slot(cent, "coords"), error = function(e) NULL)
+        if (!is.null(cc) && ncol(cc) >= 2L) coords <- cc[, 1:2, drop = FALSE]
+    }
+    if (!is.null(coords) && nrow(coords)) {
+        coords <- as.matrix(coords)
+        if (identical(flip, "geometry")) coords[, 2L] <- -coords[, 2L]
+        coords <- coords * scale_fct
+        xr <- range(coords[, 1L], na.rm = TRUE)
+        yr <- range(coords[, 2L], na.rm = TRUE)
+        overlaps <- xr[1L] <= width && xr[2L] >= 0 &&
+            yr[1L] <= ymax && yr[2L] >= ymin
+        if (!overlaps) {
+            warning("The image in the Seurat object does not overlap the ",
+                    "spatial coordinates; the image was not transferred.",
+                    call. = FALSE)
+            return(NULL)
+        }
+    }
+
+    if (terra::nlyr(r) >= 3L) terra::RGB(r) <- 1:3
+
+    S4Vectors::DataFrame(
+        sample_id = as.character(sample_id)[1L],
+        image_id = image_id,
+        data = I(list(new("SpatRasterImage", r))),
+        scaleFactor = as.numeric(scale_img)
+    )
+}
+
 # Converter function from Seurat (v4 & v5) object to SpatialFeatureExperiment
 #' @importFrom SummarizedExperiment assays assayNames
 #' @importFrom methods slot slotNames
@@ -300,6 +431,16 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
   {
     # issue message for packages that need to be installed a priori
     check_installed(c("dplyr", "tidyr", "Seurat", "SeuratObject"))
+    flip <- match.arg(flip)
+    image_scalefactors <- match.arg(image_scalefactors)
+    # Objects converted by `toSeurat()` record the original unit in `misc$SFE`.
+    # Use it so that round trips preserve micron coordinates and image scales.
+    if (is.null(unit)) {
+        stored_unit <- tryCatch(methods::slot(seu_obj, "misc")$SFE$unit,
+                                error = function(e) NULL)
+        if (is.character(stored_unit) && length(stored_unit) == 1L)
+            unit <- stored_unit
+    }
     # checks which Seurat version is present
     seu_version <-
       Biobase::package.version("Seurat") |>
@@ -318,7 +459,6 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
     # Convert from Seurat to SFE ===== ####
     # TODO (optional): support non-spatial Seurat to SFE as well? ----
     if (!is.null(seu_obj)) {
-      flip <- match.arg(flip)
       # use existing Assays
       assays_name <- SeuratObject::Assays(seu_obj)
 
@@ -356,6 +496,11 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
           # Support when Seurat object is Visium
           is_Visium <- grep("Visium",
                             class(fov_seu), value = TRUE)
+          # Bin size (microns) and bin diameter (pixels) for Visium HD. These
+          # are only available for native Seurat Visium HD objects, so they
+          # stay NULL when a VisiumV2 was created by `toSeurat()`.
+          bin_um <- NULL
+          spot_diameter <- NULL
           # Stop if FOVs or slot "images" are NOT found
           if (is.null(geoms) && length(is_Visium) == 0) {
             stop(">>> Spatial data is not found, ", "neither FOVs nor slot 'images' (for Visium)", "\n",
@@ -382,6 +527,10 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
                 as.matrix()
               colnames(spots)[grep("row", colnames(spots))] <- "pxl_row_in_fullres"
               colnames(spots)[grep("col", colnames(spots))] <- "pxl_col_in_fullres"
+              # sf uses the first coordinate as x and the second as y. Seurat
+              # stores image rows first, so reorder to (col, row) = (x, y).
+              spots <- spots[, c("pxl_col_in_fullres", "pxl_row_in_fullres"),
+                             drop = FALSE]
               spot_diameter <- slot(fov_seu, "scale.factors")[["spot"]]
               spots <- .sc2cg(spots, spotDiameter = spot_diameter, endCapStyle = "ROUND")
               # keep additional metadata
@@ -556,7 +705,15 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
             if (!is.null(cents) && length(is_Visium) == 0)
               st_geometry(colGeometry(sfe , "centroids")) <-
                 st_geometry(colGeometry(sfe , "centroids")) * mat_flip
+            if (!length(is_Visium) == 0) {
+              # Visium spot polygons are not in `cents`, so flip them here too
+              cg <- tryCatch(spotPoly(sfe), error = function(e) NULL)
+              if (!is.null(cg)) {
+                st_geometry(cg) <- st_geometry(cg) * mat_flip
+                spotPoly(sfe) <- cg
+              }
             }
+          }
 
           # add polygon geometries ----
           if (!is.null(polys)) {
@@ -565,12 +722,23 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
           }
 
           # convert pixels to microns (Visium and VisiumHD only) ----
+          scale_fct <- 1
           if (unit(sfe) == "micron" && !length(is_Visium) == 0) {
             message(">>> Converting pixels to microns")
-            if (is_Visium == "VisiumV2")
-              # set scaling factor -> microns per pixel
-              scale_fct <- bin_um / spot_diameter
-            else {
+            if (is_Visium == "VisiumV2") {
+              # set scaling factor -> microns per pixel. For a VisiumV2 made by
+              # `toSeurat()`, the bin size is unknown, in which case the
+              # coordinates are already in the requested unit.
+              if (length(bin_um) == 1L && is.finite(bin_um) &&
+                  length(spot_diameter) == 1L && is.finite(spot_diameter) &&
+                  spot_diameter > 0) {
+                scale_fct <- bin_um / spot_diameter
+              } else {
+                message(">>> Bin size not available for this VisiumV2 object; ",
+                        "coordinates are assumed to already be in microns")
+                scale_fct <- 1
+              }
+            } else {
                 df_coords <- as.data.frame(spatialCoords(sfe))
                 names(df_coords) <- c("pxl_col_in_fullres", "pxl_row_in_fullres")
                 scale_fct <- .pixel2micron(cbind(as.data.frame(colData(sfe)), df_coords))
@@ -579,37 +747,29 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
             cg$geometry <- cg$geometry * scale_fct
             spotPoly(sfe) <- cg
             spotPoly(sfe)$sample_id <- sampleIDs(sfe)
+          }
 
-            # TODO (under construction): add Images to SFE from Seurat or from custom path ----
-            # optionally make arg to provide image path to add image, ie for Xenium, Vizgen &| Visium
-            if (FALSE) {
-              # if Seurat is Visium
-              # Scale factors for images
-              # note, scale_imgs is a value in, eg @scale.factors$lowres
-              scale_imgs <-
-                slot(seu_obj, "images")[[fov_section]] |>
-                slot("scale.factors") |> _[image_scalefactors]
-              scale_imgs <- scale_imgs / scale_fct
+          # Keep spatialCoords in sync with the final column geometry ----
+          cg_name <- intersect(c("centroids", "spotPoly"),
+                               colGeometryNames(sfe))
+          if (length(cg_name)) {
+            cg_coords <- colGeometry(sfe, cg_name[1L])
+            if (cg_name[1L] == "spotPoly")
+              cg_coords <- suppressWarnings(st_centroid(cg_coords))
+            sc <- st_coordinates(cg_coords)
+            rownames(sc) <- rownames(cg_coords)
+            spatialCoords(sfe) <- sc
+          }
 
-              # eg image part
-              slot(seu_obj, "images")[[fov_section]] |>
-                slot("image") |> str()
-              # convert to image raster terra
-              # add to sfe
-
-              # eg
-              # Set up ImgData
-              img_fns2 <- file.path(dirs[i], "spatial", img_fns)
-              img_dfs <- lapply(seq_along(img_fns), function(j) {
-                .get_imgData(img_fns2[j], sample_id = sample_id[i],
-                             image_id = names(img_fns)[j],
-                             extent = NULL, scale_fct = scale_imgs[[j]],
-                             flip = TRUE)
-              })
-              img_df <- do.call(rbind, img_dfs)
-              imgData(o) <- img_df
-            }
-
+          # add images from the Seurat object ----
+          img_df <- .seu_img_to_imgData(
+            fov_seu, sample_id = sampleIDs(sfe), scale_fct = scale_fct,
+            image_scalefactors = image_scalefactors, flip = flip
+          )
+          if (!is.null(img_df)) {
+            message(">>> Adding image from Seurat object: ",
+                    img_df$image_id)
+            imgData(sfe) <- img_df
           }
 
           # add transcript coordinates ----
@@ -1371,6 +1531,8 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
             fov_misc$molecules_from <- used_row_geoms
         if (nrow(img_df))
             fov_misc$images <- as.character(img_df$image_id)
+        if (!is.null(img_arr) && !is.null(selected_img))
+            fov_misc$image_id <- as.character(img_df$image_id[selected_img])
 
         key <- .sfe_img_key(s, used_keys)
         used_keys <- c(used_keys, key)

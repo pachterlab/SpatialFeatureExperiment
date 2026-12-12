@@ -468,6 +468,12 @@ sfe_conv_vis <-
 sfe_conv_vis
 ```
 
+If the Seurat object contains an image, such as the tissue image in a Visium
+object, the image is transferred to `imgData()` of the SFE object.
+```{r}
+imgData(sfe_conv_vis)[, c("sample_id", "image_id", "scaleFactor")]
+```
+
 Conversely, an SFE object can be converted to a Seurat v5/v6 object with
 `toSeurat()`. Column geometries become fields of view (FOVs), with
 `centroids` and `segmentation` boundaries, and images are stored as

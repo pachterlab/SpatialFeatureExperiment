@@ -209,6 +209,218 @@ test_that("Convert SFE to Seurat, VisiumV2 with image", {
                              "VisiumV2"))
 })
 
+test_that("Convert Seurat Visium to SFE with image", {
+    skip_if_not_installed("Seurat")
+    skip_if_not_installed("SeuratObject")
+    seu <- SeuratTestData("Visium")
+    fov <- seu[[SeuratObject::Images(seu)[1]]]
+    arr <- methods::slot(fov, "image")
+    sfac <- methods::slot(fov, "scale.factors")[["lowres"]]
+    coords <- methods::slot(fov, "coordinates")
+
+    sfe <- toSpatialFeatureExperiment(seu, flip = "geometry")
+    expect_equal(nrow(imgData(sfe)), 1L)
+    expect_equal(imgData(sfe)$image_id, "lowres")
+    expect_equal(imgData(sfe)$scaleFactor, sfac)
+    img <- getImg(sfe)
+    expect_s4_class(img, "SpatRasterImage")
+    expect_equal(dim(img), dim(arr))
+
+    # Spatial coordinates are (col, row), and y is flipped to align with the
+    # image when flip = "geometry".
+    xy <- spatialCoords(sfe)
+    ind <- match(rownames(xy), rownames(coords))
+    expect_equal(unname(xy[, 1L]), unname(coords$imagecol[ind]))
+    expect_equal(unname(xy[, 2L]), -unname(coords$imagerow[ind]))
+
+    # Pixel values sampled at the spot coordinates match Seurat's own indexing
+    check_img_alignment <- function(sfe, arr, sfac) {
+        xy <- spatialCoords(sfe)
+        e <- as.vector(ext(getImg(sfe)))
+        # With flip = "geometry" y is negative and points up; with
+        # flip = "image" y stays positive and the image is flipped.
+        sign_y <- if (e[4L] <= 0) -1 else 1
+        pos_c <- xy[, 1L] * sfac
+        pos_r <- sign_y * xy[, 2L] * sfac
+        rr <- pmin(pmax(floor(pos_r) + 1L, 1L), dim(arr)[1L])
+        cc <- pmin(pmax(floor(pos_c) + 1L, 1L), dim(arr)[2L])
+        v_nat <- rowMeans(cbind(
+            arr[cbind(rr, cc, 1L)],
+            arr[cbind(rr, cc, 2L)],
+            arr[cbind(rr, cc, 3L)]
+        ))
+        v_img <- terra::extract(
+            terra::mean(getImg(sfe)), terra::vect(xy)
+        )$mean
+        expect_equal(v_img, v_nat, tolerance = 1e-8)
+    }
+    check_img_alignment(sfe, arr, sfac)
+
+    # flip = "image" flips the image rather than the coordinates
+    sfe_img <- toSpatialFeatureExperiment(seu, flip = "image")
+    expect_equal(imgData(sfe_img)$scaleFactor, sfac)
+    e_img <- as.vector(ext(getImg(sfe_img)))
+    names(e_img) <- c("xmin", "xmax", "ymin", "ymax")
+    expect_equal(
+        unname(e_img[c("ymin", "ymax")]),
+        c(0, dim(arr)[1L] / sfac)
+    )
+    check_img_alignment(sfe_img, arr, sfac)
+
+    # Micron units scale both the coordinates and the image consistently
+    sfe_um <- toSpatialFeatureExperiment(seu, flip = "geometry", unit = "micron")
+    expect_equal(unit(sfe_um), "micron")
+    e <- as.vector(ext(getImg(sfe_um)))
+    names(e) <- c("xmin", "xmax", "ymin", "ymax")
+    expect_lte(max(spatialCoords(sfe_um)[, 1L]), e[["xmax"]])
+    expect_gte(min(spatialCoords(sfe_um)[, 2L]), e[["ymin"]])
+    check_img_alignment(sfe_um, arr, imgData(sfe_um)$scaleFactor)
+
+    # Round trip SFE -> Seurat -> SFE preserves the unit, coordinates and image
+    seu_rt <- toSeurat(sfe, verbose = FALSE)
+    expect_equal(seu_rt@misc$SFE$unit, unit(sfe))
+    sfe_rt <- toSpatialFeatureExperiment(seu_rt, flip = "geometry")
+    expect_equal(unit(sfe_rt), unit(sfe))
+    expect_equal(nrow(imgData(sfe_rt)), 1L)
+    expect_equal(imgData(sfe_rt)$image_id, imgData(sfe)$image_id)
+    expect_equal(imgData(sfe_rt)$scaleFactor, imgData(sfe)$scaleFactor)
+    expect_equal(unname(spatialCoords(sfe_rt)),
+                 unname(spatialCoords(sfe)), tolerance = 1e-6)
+    expect_equal(as.vector(ext(getImg(sfe_rt))),
+                 as.vector(ext(getImg(sfe))), tolerance = 1e-6)
+})
+
+test_that("Convert Seurat VisiumV2 to SFE with image", {
+    skip_if_not_installed("Seurat")
+    skip_if_not_installed("SeuratObject")
+    sfe <- read10xVisiumSFE(dirs = "ob", type = "HDF5", data = "filtered",
+                            images = c("lowres", "hires"), unit = "micron",
+                            flip = "geometry", add_centroids = TRUE)
+    seu <- toSeurat(sfe, image_scalefactors = "lowres", verbose = FALSE)
+    fov <- seu[[SeuratObject::Images(seu)[1]]]
+    expect_s4_class(fov, "VisiumV2")
+
+    sfe2 <- toSpatialFeatureExperiment(seu, flip = "geometry")
+    expect_equal(nrow(imgData(sfe2)), 1L)
+    expect_equal(imgData(sfe2)$image_id, "lowres")
+    expect_equal(imgData(sfe2)$scaleFactor,
+                 imgData(sfe)$scaleFactor[imgData(sfe)$image_id == "lowres"])
+
+    img <- getImg(sfe2)
+    expect_s4_class(img, "SpatRasterImage")
+    expect_equal(dim(img)[1:2],
+                 dim(getImg(sfe, image_id = "lowres"))[1:2])
+    e <- as.vector(ext(img))
+    e_src <- as.vector(ext(getImg(sfe, image_id = "lowres")))
+    names(e) <- names(e_src) <- c("xmin", "xmax", "ymin", "ymax")
+    expect_equal(e[["xmax"]] - e[["xmin"]],
+                 e_src[["xmax"]] - e_src[["xmin"]], tolerance = 1e-8)
+    expect_equal(e[["ymax"]] - e[["ymin"]],
+                 e_src[["ymax"]] - e_src[["ymin"]], tolerance = 1e-8)
+
+    # The transferred image aligns with the converted coordinates
+    xy <- spatialCoords(sfe2)
+    sfac <- imgData(sfe2)$scaleFactor
+    arr <- terra::as.array(img)
+    pos_c <- xy[, 1L] * sfac
+    pos_r <- -xy[, 2L] * sfac
+    rr <- pmin(pmax(floor(pos_r) + 1L, 1L), dim(arr)[1L])
+    cc <- pmin(pmax(floor(pos_c) + 1L, 1L), dim(arr)[2L])
+    v_nat <- rowMeans(cbind(
+        arr[cbind(rr, cc, 1L)],
+        arr[cbind(rr, cc, 2L)],
+        arr[cbind(rr, cc, 3L)]
+    ))
+    v_img <- terra::extract(terra::mean(img), terra::vect(xy))$mean
+    expect_equal(v_img, v_nat, tolerance = 1e-8)
+
+    # The unit recorded by toSeurat() is restored by toSpatialFeatureExperiment()
+    expect_equal(unit(sfe2), "micron")
+    seu2 <- toSeurat(sfe2, image_scalefactors = "lowres", verbose = FALSE)
+    sfe3 <- toSpatialFeatureExperiment(seu2, flip = "geometry")
+    expect_equal(unit(sfe3), "micron")
+    expect_equal(imgData(sfe3)$image_id, "lowres")
+    expect_equal(imgData(sfe3)$scaleFactor, imgData(sfe2)$scaleFactor)
+    expect_equal(unname(spatialCoords(sfe3)),
+                 unname(spatialCoords(sfe2)), tolerance = 1e-6)
+})
+
+test_that("Convert native Seurat VisiumV2 to SFE with image", {
+    skip_if_not_installed("Seurat")
+    skip_if_not_installed("SeuratObject")
+    mat <- Seurat::Read10X_h5(
+        file.path("ob", "filtered_feature_bc_matrix.h5")
+    )
+    seu <- Seurat::CreateSeuratObject(mat, assay = "Spatial")
+    img <- Seurat::Read10X_Image(
+        file.path("ob", "spatial"), image.name = "tissue_lowres_image.png",
+        assay = "Spatial", slice = "slice1"
+    )
+    expect_s4_class(img, "VisiumV2")
+    # Match the order of the cells in the object and the image
+    seu <- seu[, SeuratObject::Cells(img)]
+    seu[["slice1"]] <- img
+
+    arr <- methods::slot(img, "image")
+    sfac <- methods::slot(img, "scale.factors")[["lowres"]]
+    sfe <- toSpatialFeatureExperiment(seu, flip = "geometry",
+                                      unit = "full_res_image_pixel")
+    expect_equal(nrow(imgData(sfe)), 1L)
+    expect_equal(imgData(sfe)$image_id, "lowres")
+    expect_equal(imgData(sfe)$scaleFactor, sfac)
+    expect_equal(dim(getImg(sfe))[1:2], dim(arr)[1:2])
+
+    # Pixel values sampled at the spot coordinates match Seurat's own indexing
+    xy <- spatialCoords(sfe)
+    rr <- pmin(pmax(floor(-xy[, 2L] * sfac) + 1L, 1L), dim(arr)[1L])
+    cc <- pmin(pmax(floor(xy[, 1L] * sfac) + 1L, 1L), dim(arr)[2L])
+    v_nat <- rowMeans(cbind(
+        arr[cbind(rr, cc, 1L)],
+        arr[cbind(rr, cc, 2L)],
+        arr[cbind(rr, cc, 3L)]
+    ))
+    v_img <- terra::extract(
+        terra::mean(getImg(sfe)), terra::vect(xy)
+    )$mean
+    expect_equal(v_img, v_nat, tolerance = 1e-8)
+})
+
+test_that("Round trip Seurat and SFE with a Xenium image", {
+    skip_if_not_installed("Seurat")
+    skip_if_not_installed("SeuratObject")
+    skip_if_not_installed("RBioFormats")
+    xenium <- XeniumOutput("v1")
+    sfe <- readXenium(xenium, image = "morphology_focus")
+    expect_equal(unit(sfe), "micron")
+
+    seu <- toSeurat(sfe, verbose = FALSE)
+    fov <- seu[[SeuratObject::Images(seu)[1]]]
+    expect_s4_class(fov, "VisiumV2")
+    expect_equal(seu@misc$SFE$unit, "micron")
+    arr <- methods::slot(fov, "image")
+    sfac <- methods::slot(fov, "scale.factors")[["lowres"]]
+
+    sfe2 <- toSpatialFeatureExperiment(seu, flip = "geometry")
+    expect_equal(nrow(imgData(sfe2)), 1L)
+    expect_equal(imgData(sfe2)$image_id, "morphology_focus")
+    expect_equal(unit(sfe2), "micron")
+    expect_equal(imgData(sfe2)$scaleFactor, sfac)
+    expect_equal(dim(getImg(sfe2))[1:2], dim(arr)[1:2])
+
+    xy <- spatialCoords(sfe2)
+    rr <- pmin(pmax(floor(-xy[, 2L] * sfac) + 1L, 1L), dim(arr)[1L])
+    cc <- pmin(pmax(floor(xy[, 1L] * sfac) + 1L, 1L), dim(arr)[2L])
+    v_nat <- rowMeans(cbind(
+        arr[cbind(rr, cc, 1L)],
+        arr[cbind(rr, cc, 2L)],
+        arr[cbind(rr, cc, 3L)]
+    ))
+    v_img <- terra::extract(
+        terra::mean(getImg(sfe2)), terra::vect(xy)
+    )$mean
+    expect_equal(v_img, v_nat, tolerance = 1e-8)
+})
+
 test_that("Convert SFE to Seurat, reduced dimensions and altExps", {
     skip_if_not_installed("Seurat")
     skip_if_not_installed("SeuratObject")

@@ -4,6 +4,7 @@
 * Added `toSeurat()` and `as.Seurat()` methods to convert `SpatialFeatureExperiment` objects to Seurat v5/v6 objects, preserving geometries as FOV boundaries, images, molecules, reduced dimensions, and alternative experiments
 * Added a vignette for converting `SpatialFeatureExperiment` objects to Seurat and plotting the resulting tissue and images
 * `toSeurat()` gains `maxcell` and `resolution` arguments so that large `SpatRasterImage` and `BioFormatsImage` images can be downsampled (or read from a lower resolution of an OME-TIFF pyramid) before they are loaded into memory
+* `toSpatialFeatureExperiment()` now transfers images stored in Seurat `VisiumV1` and `VisiumV2` FOVs to `imgData()`, and Visium coordinates are ordered as (col, row) so that they align with the transferred image; Seurat objects created by `toSeurat()` also restore their original unit on round trip
 
 # Version 1.16.0 (11/25/2026)
 * Deprecated some functionalities in `formatTxSpots()`: split spots by z-planes (and related arguments), split spots by cell compartments in CosMX, and option to format the transcript spots for colGeometires
