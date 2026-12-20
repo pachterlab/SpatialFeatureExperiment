@@ -147,7 +147,9 @@ it's GeoTIFF.}
 "hires". Only for 10X Visium, image scaling factors are from
 \code{scalefactors_json.json} file. When coercing from a Seurat object, the
 image stored in the Seurat object is transferred, and this argument
-selects the matching scale factor from the object.}
+selects the matching scale factor from the object. If the Seurat object was
+created from an SFE object with non-Visium data, then this defaults to
+"hires".}
 
 \item{BPPARAM}{Deprecated when coercing from \code{SpatialExperiment}, but is
 used when coercing from \code{Seurat} object.}

@@ -142,11 +142,6 @@ test_that("Convert SFE to Seurat, FOV without image", {
     expect_equal(names(seu@misc$SFE$annotGeometries),
                  annotGeometryNames(sfe))
     expect_false(is.null(seu@misc$SFE$spatialGraphs))
-
-    # S3 coercion method
-    seu2 <- SeuratObject::as.Seurat(sfe, verbose = FALSE)
-    expect_s4_class(seu2, "Seurat")
-    expect_equal(colnames(seu2), colnames(seu))
 })
 
 test_that("Convert SFE to Seurat, VisiumV2 with image", {
@@ -155,7 +150,7 @@ test_that("Convert SFE to Seurat, VisiumV2 with image", {
     sfe <- read10xVisiumSFE(dirs = "ob", data = "filtered",
                             images = c("lowres", "hires"), unit = "micron",
                             flip = "geometry", add_centroids = TRUE)
-    seu <- toSeurat(sfe, image_scalefactors = "lowres", verbose = FALSE)
+    seu <- toSeurat(sfe, image_id = "lowres", verbose = FALSE)
 
     fov <- seu[[SeuratObject::Images(seu)[1]]]
     expect_s4_class(fov, "VisiumV2")
@@ -191,7 +186,7 @@ test_that("Convert SFE to Seurat, VisiumV2 with image", {
 
     # maxcell downsamples a SpatRasterImage before it is loaded into memory.
     # The scale factors must follow the stored, downsampled image.
-    seu_small <- toSeurat(sfe, image_scalefactors = "lowres", maxcell = 1e5,
+    seu_small <- toSeurat(sfe, image_id = "lowres", maxcell = 1e5,
                           verbose = FALSE)
     fov_small <- seu_small[[SeuratObject::Images(seu_small)[1]]]
     img_small <- methods::slot(fov_small, "image")
@@ -203,7 +198,7 @@ test_that("Convert SFE to Seurat, VisiumV2 with image", {
     expect_true(all(coords_small$y >= 0 & coords_small$y <= dim(img_small)[1L]))
 
     # Images can be omitted, in which case a plain FOV is created
-    seu2 <- toSeurat(sfe, image = FALSE, verbose = FALSE)
+    seu2 <- toSeurat(sfe, image_id = NULL, verbose = FALSE)
     expect_s4_class(seu2[[SeuratObject::Images(seu2)[1]]], "FOV")
     expect_false(methods::is(seu2[[SeuratObject::Images(seu2)[1]]],
                              "VisiumV2"))
@@ -277,7 +272,7 @@ test_that("Convert Seurat Visium to SFE with image", {
     check_img_alignment(sfe_um, arr, imgData(sfe_um)$scaleFactor)
 
     # Round trip SFE -> Seurat -> SFE preserves the unit, coordinates and image
-    seu_rt <- toSeurat(sfe, verbose = FALSE)
+    seu_rt <- toSeurat(sfe, verbose = FALSE, image_id = "lowres")
     expect_equal(seu_rt@misc$SFE$unit, unit(sfe))
     sfe_rt <- toSpatialFeatureExperiment(seu_rt, flip = "geometry")
     expect_equal(unit(sfe_rt), unit(sfe))
@@ -296,7 +291,7 @@ test_that("Convert Seurat VisiumV2 to SFE with image", {
     sfe <- read10xVisiumSFE(dirs = "ob", type = "HDF5", data = "filtered",
                             images = c("lowres", "hires"), unit = "micron",
                             flip = "geometry", add_centroids = TRUE)
-    seu <- toSeurat(sfe, image_scalefactors = "lowres", verbose = FALSE)
+    seu <- toSeurat(sfe, image_id = "lowres", verbose = FALSE)
     fov <- seu[[SeuratObject::Images(seu)[1]]]
     expect_s4_class(fov, "VisiumV2")
 
@@ -336,7 +331,7 @@ test_that("Convert Seurat VisiumV2 to SFE with image", {
 
     # The unit recorded by toSeurat() is restored by toSpatialFeatureExperiment()
     expect_equal(unit(sfe2), "micron")
-    seu2 <- toSeurat(sfe2, image_scalefactors = "lowres", verbose = FALSE)
+    seu2 <- toSeurat(sfe2, image_id= "lowres", verbose = FALSE)
     sfe3 <- toSpatialFeatureExperiment(seu2, flip = "geometry")
     expect_equal(unit(sfe3), "micron")
     expect_equal(imgData(sfe3)$image_id, "lowres")
@@ -398,7 +393,7 @@ test_that("Round trip Seurat and SFE with a Xenium image", {
     expect_s4_class(fov, "VisiumV2")
     expect_equal(seu@misc$SFE$unit, "micron")
     arr <- methods::slot(fov, "image")
-    sfac <- methods::slot(fov, "scale.factors")[["lowres"]]
+    sfac <- methods::slot(fov, "scale.factors")[["hires"]]
 
     sfe2 <- toSpatialFeatureExperiment(seu, flip = "geometry")
     expect_equal(nrow(imgData(sfe2)), 1L)

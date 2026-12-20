@@ -114,7 +114,9 @@
 #'   "hires". Only for 10X Visium, image scaling factors are from
 #'   `scalefactors_json.json` file. When coercing from a Seurat object, the
 #'   image stored in the Seurat object is transferred, and this argument
-#'   selects the matching scale factor from the object.
+#'   selects the matching scale factor from the object. If the Seurat object was
+#'   created from an SFE object with non-Visium data, then this defaults to 
+#'   "hires".
 #' @param unit Default unit is \code{"micron"}. However for Visium one can
 #'   choose between \code{"micron"} or \code{"full_res_image_pixel"}. When
 #'   coercing from a Seurat object created by \code{toSeurat()}, the unit
@@ -296,69 +298,47 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
 # an SFE object. Seurat only stores images as arrays in VisiumV1/VisiumV2
 # objects, so large images have already been loaded by Seurat at this point.
 .seu_img_to_imgData <- function(fov_seu, sample_id, scale_fct = 1,
-                                image_scalefactors = "lowres",
+                                image_scalefactors = "hiwres",
                                 flip = c("geometry", "image", "none"),
                                 image_id = NULL) {
+    # For one FOV
     flip <- match.arg(flip)
     if (!"image" %in% slotNames(fov_seu)) return(NULL)
     img <- methods::slot(fov_seu, "image")
     if (is.null(img)) return(NULL)
+    # Should be array; no way SpatRaster gets into Seurat
+    r <- terra::rast(img)
 
-    r <- if (inherits(img, "SpatRaster")) {
-        img
-    } else if (inherits(img, "ExtImage")) {
-        arr <- as.array(img)
-        if (length(dim(arr)) == 3L) arr <- aperm(arr, c(2L, 1L, 3L))
-        terra::rast(arr)
-    } else if (is.character(img) && length(img) == 1L) {
-        tryCatch(terra::rast(img), error = function(e) NULL)
-    } else if (is.array(img) || is.matrix(img)) {
-        terra::rast(img)
-    } else {
-        NULL
-    }
-    if (is.null(r)) {
-        warning("Cannot convert the image in the Seurat object to a ",
-                "SpatRaster; the image was not transferred.", call. = FALSE)
-        return(NULL)
-    }
-
-    # Image scale factors in Seurat are image pixels per coordinate unit.
-    sf <- if ("scale.factors" %in% slotNames(fov_seu)) {
+    # Convert Seurat scale factors to SFE ones if unit is micron
+    scale_fct <- if ("scale.factors" %in% slotNames(fov_seu)) {
         methods::slot(fov_seu, "scale.factors")
     } else {
         NULL
     }
-    sf <- if (is.null(sf)) NULL else unlist(sf)
+    if (!is.null(scale_fct)) scale_fct <- unlist(scale_fct)
     scale_img <- NULL
-    if (!is.null(sf) && length(sf)) {
-        if (image_scalefactors %in% names(sf)) {
-            scale_img <- sf[[image_scalefactors]]
+    if (!is.null(scale_fct) && length(scale_fct)) {
+        if (image_scalefactors %in% names(scale_fct)) {
+            scale_img <- scale_fct[[image_scalefactors]]
         } else {
-            nm_use <- if (length(names(sf))) names(sf)[1L] else 1L
+            nm_use <- if (length(names(scale_fct))) names(scale_fct)[1L] else 1L
             warning("Image scale factor '", image_scalefactors,
                     "' was not found in the Seurat object; using '",
                     nm_use, "'.", call. = FALSE)
-            scale_img <- sf[[1L]]
+            scale_img <- scale_fct[[1L]]
         }
     }
     if (is.null(scale_img) || !is.finite(scale_img) || scale_img <= 0)
         scale_img <- 1
-    # Convert from Seurat coordinate units to SFE coordinate units.
-    if (!is.numeric(scale_fct) || length(scale_fct) != 1L ||
-        !is.finite(scale_fct) || scale_fct <= 0)
-        scale_fct <- 1
-    scale_img <- scale_img / scale_fct
-    if (!is.finite(scale_img) || scale_img <= 0) scale_img <- 1
-
+    # No need to convert scale factors -- SFE doesn't use them anyway
     misc <- tryCatch(methods::slot(fov_seu, "misc"),
                      error = function(e) NULL)
     if (is.null(image_id)) {
         image_id <- misc$image_id
         if (is.null(image_id) && length(misc$images))
             image_id <- misc$images[1L]
-        if (is.null(image_id) && !is.null(sf) &&
-            image_scalefactors %in% names(sf))
+        if (is.null(image_id) && !is.null(scale_fct) &&
+            image_scalefactors %in% names(scale_fct))
             image_id <- image_scalefactors
         if (is.null(image_id)) image_id <- "image"
     }
@@ -394,7 +374,7 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
     if (!is.null(coords) && nrow(coords)) {
         coords <- as.matrix(coords)
         if (identical(flip, "geometry")) coords[, 2L] <- -coords[, 2L]
-        coords <- coords * scale_fct
+        coords <- coords * scale_img
         xr <- range(coords[, 1L], na.rm = TRUE)
         yr <- range(coords[, 2L], na.rm = TRUE)
         overlaps <- xr[1L] <= width && xr[2L] >= 0 &&
@@ -485,6 +465,10 @@ setMethod("toSpatialFeatureExperiment", "SingleCellExperiment",
           # Make `sf` df geometries
           # get spatial S4 FOV object
           fov_seu <- seu_obj[[fov_names[fov_section]]]
+          imgs <- fov_seu@misc$images
+          # default to hires for non-Visium converted from SFE
+          if (length(imgs) && !any(imgs %in% c("lowres", "hires"))) 
+              image_scalefactors <- "hires" #not visium
           # get FOV main names
           fovs <- names(fov_seu)
           if(!is.null(fovs)) {
@@ -1038,16 +1022,6 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
     arr
 }
 
-.sfe_img_extent <- function(img) {
-    if (!inherits(img, c("SpatRasterImage", "ExtImage", "BioFormatsImage")))
-        return(NULL)
-    e <- tryCatch(ext(img), error = function(e) NULL)
-    if (is.null(e)) return(NULL)
-    e <- as.vector(e)
-    if (length(e) < 4L || any(!is.finite(e[1:4]))) return(NULL)
-    stats::setNames(e[1:4], c("xmin", "xmax", "ymin", "ymax"))
-}
-
 .sfe_img_scale <- function(img, extent, dims = NULL) {
     d <- if (is.null(dims)) tryCatch(dim(img), error = function(e) NULL) else dims
     if (is.null(d) || length(d) < 2L) return(NULL)
@@ -1086,16 +1060,10 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
     nm <- names(mats)
     if (is.null(nm)) nm <- rep("", length(mats))
     nm[!nzchar(nm)] <- paste0("assay", which(!nzchar(nm)))
-    pick <- function(candidates) {
-        for (cand in candidates) {
-            i <- which(nm == cand)
-            if (length(i)) return(mats[[i[1L]]])
-        }
-        NULL
-    }
-    counts <- pick("counts")
-    data <- pick(c("logcounts", "data"))
-    scale_data <- pick(c("scaledata", "scale.data"))
+    
+    counts <- mats[["counts"]]
+    data <- mats[["logcounts"]]
+    scale_data <- mats[[which(nm %in% c("scaledata", "scale.data"))[1]]]
     if (!is.null(data) && "logcounts" %in% nm && "data" %in% nm)
         warning("Both 'logcounts' and 'data' are present; using 'logcounts' as ",
                 "the Seurat 'data' layer.")
@@ -1111,15 +1079,15 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
         a <- do.call(SeuratObject::CreateAssay5Object, args)
         if (!is.null(scale_data))
             SeuratObject::LayerData(a, layer = "scale.data") <- scale_data
-        other <- setdiff(nm, c("counts", "logcounts", "data", "scaledata", "scale.data"))
-        for (o in other) SeuratObject::LayerData(a, layer = o) <- mats[[which(nm == o)[1L]]]
+        other <- setdiff(nm, c("counts", "logcounts", "scaledata", "scale.data"))
+        for (o in other) SeuratObject::LayerData(a, layer = o) <- mats[[o]]
     } else {
         a <- SeuratObject::CreateAssayObject(counts = counts %||% data)
         if (!is.null(counts) && !is.null(data))
             a <- SeuratObject::SetAssayData(a, slot = "data", new.data = data)
         if (!is.null(scale_data))
             a <- SeuratObject::SetAssayData(a, slot = "scale.data", new.data = scale_data)
-        other <- setdiff(nm, c("counts", "logcounts", "data", "scaledata", "scale.data"))
+        other <- setdiff(nm, c("counts", "logcounts", "scaledata", "scale.data"))
         if (length(other))
             warning("Only 'counts', 'data' and 'scale.data' can be stored in ",
                     "Seurat v4 assays; dropped: ", paste(other, collapse = ", "))
@@ -1246,16 +1214,12 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
 
 .sfe_to_seu <- function(x, assay = NULL,
                         project = "SpatialFeatureExperiment",
-                        image = TRUE, molecules = TRUE,
+                        image_id = imageIDs(x)[1], molecules = TRUE,
                         flip = c("geometry", "none"),
-                        image_scalefactors = c("lowres", "hires"),
                         maxcell = 1e7, resolution = 4L,
                         verbose = TRUE) {
     check_installed(c("Seurat", "SeuratObject"))
-    requireNamespace("Seurat", quietly = TRUE)
-    requireNamespace("SeuratObject", quietly = TRUE)
     flip <- match.arg(flip)
-    image_scalefactors <- match.arg(image_scalefactors)
 
     assay_names <- SummarizedExperiment::assayNames(x)
     if (!length(assay_names)) stop("The SFE object has no assays.")
@@ -1279,30 +1243,15 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
     for (an in SingleCellExperiment::altExpNames(x)) {
         if (identical(an, main)) next
         alt <- SingleCellExperiment::altExp(x, an)
-        if (!setequal(colnames(alt), colnames(obj))) {
-            warning("Cells in alternative experiment '", an, "' do not match the ",
-                    "main experiment; skipping.")
-            next
-        }
-        if (!identical(colnames(alt), colnames(obj)))
-            alt <- alt[, colnames(obj)]
         if (verbose) message(">>> Adding alternative experiment as assay: ", an)
         obj[[an]] <- .sfe_assay_to_seurat(alt)
     }
 
     # Reduced dimensions
     for (dr in SingleCellExperiment::reducedDimNames(x)) {
-        rdim <- SingleCellExperiment::reducedDim(x, dr)
+        rdim <- SingleCellExperiment::reducedDim(x, dr, withDimnames = TRUE)
         attrs <- attributes(rdim)
         emb <- as.matrix(rdim)
-        if (is.null(rownames(emb))) rownames(emb) <- colnames(x)
-        common <- intersect(colnames(obj), rownames(emb))
-        if (!length(common)) {
-            warning("Reduced dimension '", dr, "' has no cells in common with the ",
-                    "Seurat object; skipping.")
-            next
-        }
-        emb <- emb[common, , drop = FALSE]
         key <- .sfe_dr_key(emb, dr)
         dr_args <- list(
             embeddings = emb, assay = main, key = key
@@ -1343,48 +1292,26 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
                 error = function(e) NULL
             )
             if (is.null(g) || !nrow(g)) next
-            if (!inherits(g, "sf"))
-                g <- tryCatch(sf::st_as_sf(g), error = function(e) NULL)
+            if (inherits(g, "DuckDBDataFrame"))
+                g <- tryCatch(DuckDBSpatial::st_as_sf(g), error = function(e) NULL)
             if (is.null(g) || !nrow(g)) next
             geoms[[nm]] <- g
         }
 
-        sc <- tryCatch(SpatialExperiment::spatialCoords(x), error = function(e) NULL)
-        if (!is.null(sc) && nrow(sc)) {
-            if (!is.null(rownames(sc))) {
-                sc <- sc[rownames(sc) %in% cells_s, , drop = FALSE]
-            } else if (length(cells_s) == nrow(sc)) {
-                rownames(sc) <- cells_s
-            }
-            if (!nrow(sc)) sc <- NULL
-        }
+        sc <- SpatialExperiment::spatialCoords(x)
 
-        img_arr <- NULL
-        img_ext <- NULL
-        selected_img <- NULL
         img_df <- img_df_all[as.character(img_df_all$sample_id) == s, , drop = FALSE]
-        if (isTRUE(image) && nrow(img_df)) {
-            ids <- as.character(img_df$image_id)
-            idx <- c(match(image_scalefactors, ids), seq_along(ids))
-            idx <- unique(idx[!is.na(idx)])
-            for (j in idx) {
-                arr <- tryCatch(
-                    .sfe_img_to_array(img_df$data[[j]], maxcell = maxcell,
-                                      resolution = resolution),
-                    error = function(e) NULL
-                )
-                e <- tryCatch(.sfe_img_extent(img_df$data[[j]]),
-                              error = function(e) NULL)
-                if (!is.null(arr) && !is.null(e)) {
-                    img_arr <- arr
-                    img_ext <- e
-                    selected_img <- j
-                    break
-                }
-            }
-            if (is.null(img_arr) && verbose)
+        if (!is.null(image_id) && nrow(img_df)) {
+            if (!image_id %in% img_df$image_id && verbose)
                 message(">>> No usable image found for sample ", s,
                         "; creating an FOV without an image.")
+            img <- img_df$data[[which(img_df$image_id == image_id)[1]]]
+            img_arr <- .sfe_img_to_array(img, maxcell = maxcell,
+                                     resolution = resolution)
+            img_ext <- ext(img)
+        } else {
+            img_ext <- NULL
+            img_arr <- NULL
         }
 
         # When there is an image, its extent defines the coordinate system so
@@ -1418,16 +1345,11 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
 
         bounds <- list()
         spot_g <- NULL
-        poly_geoms <- list()
-        point_geoms <- list()
-        for (nm in names(geoms)) {
-            gt <- unique(as.character(sf::st_geometry_type(geoms[[nm]])))
-            if (any(gt %in% c("POLYGON", "MULTIPOLYGON"))) {
-                poly_geoms[[nm]] <- geoms[[nm]]
-            } else if (any(gt %in% c("POINT", "MULTIPOINT"))) {
-                point_geoms[[nm]] <- geoms[[nm]]
-            }
-        }
+
+        gt <- vapply(geoms, function(x) st_geometry_type(x, by_geometry = FALSE) |> as.character(),
+                     FUN.VALUE = character(1))
+        poly_geoms <- geoms[gt %in% c("POLYGON", "MULTIPOLYGON")]
+        point_geoms <- geoms[gt %in% c("POINT", "MULTIPOINT")]
 
         used_geoms <- character()
         for (nm in names(poly_geoms)) {
@@ -1447,7 +1369,7 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
             if (!is.null(seg)) {
                 bounds[[bname]] <- seg
                 used_geoms <- c(used_geoms, nm)
-                if (nm == "spotPoly" || is.null(spot_g))
+                if (nm == "spotPoly" && is.null(spot_g))
                     spot_g <- poly_geoms[[nm]]
             }
         }
@@ -1488,10 +1410,6 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
         }
 
         if (!length(bounds)) {
-            if (is.null(sc)) {
-                warning("Sample '", s, "' has no usable spatial geometries; skipping.")
-                next
-            }
             df <- data.frame(
                 x = sc[, 1L], y = sc[, 2L], cell = rownames(sc),
                 row.names = rownames(sc), stringsAsFactors = FALSE
@@ -1531,8 +1449,8 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
             fov_misc$molecules_from <- used_row_geoms
         if (nrow(img_df))
             fov_misc$images <- as.character(img_df$image_id)
-        if (!is.null(img_arr) && !is.null(selected_img))
-            fov_misc$image_id <- as.character(img_df$image_id[selected_img])
+        if (!is.null(img_arr) && !is.null(image_id))
+            fov_misc$image_id <- image_id
 
         key <- .sfe_img_key(s, used_keys)
         used_keys <- c(used_keys, key)
@@ -1540,42 +1458,21 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
         if (!is.null(img_arr)) {
             spot <- if (!is.null(spot_g)) .sfe_spot_diameter(spot_g) else NULL
             if (is.null(spot) || !is.finite(spot) || spot <= 0) spot <- 1
-            lowres <- hires <- NULL
-            for (j in seq_len(nrow(img_df))) {
-                e <- tryCatch(.sfe_img_extent(img_df$data[[j]]),
-                              error = function(e) NULL)
-                if (is.null(e)) next
-                sc_j <- .sfe_img_scale(img_df$data[[j]], e)
-                if (is.null(sc_j)) next
-                id <- as.character(img_df$image_id[j])
-                if (id == "lowres") lowres <- sc_j
-                if (id == "hires") hires <- sc_j
-            }
-            # The stored image may have been downsampled (SpatRasterImage with
-            # maxcell) or read from a lower resolution of an OME-TIFF
-            # (BioFormatsImage with resolution). Use the dimensions of the
-            # stored array so that scale factors match the image that Seurat
-            # actually holds.
-            selected_scale <- .sfe_img_scale(
-                img_df$data[[selected_img]], img_ext, dims = dim(img_arr)
-            )
-            selected_id <- as.character(img_df$image_id[selected_img])
-            src_scale <- .sfe_img_scale(img_df$data[[selected_img]], img_ext)
-            # If the stored array is smaller than the source image, then it was
-            # downsampled. Both scale factors must then refer to the stored
-            # array, since it is the only image in the Seurat object.
-            rescaled <- is.null(src_scale) || is.null(selected_scale) ||
-                !isTRUE(all.equal(src_scale, selected_scale))
-            if (rescaled) {
-                lowres <- hires <- selected_scale
+            lowres <- hires <- 1
+            rescaled <- (inherits(img, "SpatRasterImage") & (nrow(img_arr)*ncol(img_arr) > maxcell)) |
+                (inherits(img, "BioFormatsImage") & resolution > 1L)
+            if (image_id %in% c("lowres", "hires") && !rescaled) {
+                lowres <- img_df$scaleFactor[img_df$image_id == "lowres"]
+                hires <- img_df$scaleFactor[img_df$image_id == "hires"]
             } else {
-                if (identical(selected_id, "lowres")) lowres <- selected_scale
-                if (identical(selected_id, "hires")) hires <- selected_scale
-                if (is.null(lowres)) lowres <- selected_scale
-                if (is.null(hires)) hires <- selected_scale
+                # When it's not Visium but need to hack Seurat to have the image
+                img <- img_df$data[[which(img_df$image_id == image_id)[1]]]
+                e <- ext(img)
+                o <- .sfe_img_scale(img, e, dims = dim(img_arr))
+                if (image_id == "lowres") lowres <- o
+                else hires <- o
             }
-            if (is.null(lowres)) lowres <- 1
-            if (is.null(hires)) hires <- lowres
+            if (!length(hires)) hires <- lowres
             sfacs <- Seurat::scalefactors(
                 spot = spot, fiducial = 1, hires = hires, lowres = lowres
             )
@@ -1640,9 +1537,6 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
 #' @param assay A character scalar giving the name of the Seurat assay. Defaults
 #'   to \code{mainExpName(x)}, or \code{"RNA"} if that is not set.
 #' @param project Project name for the Seurat object.
-#' @param image Logical, whether to add images to the Seurat object. If images
-#'   are present, one \code{VisiumV2} object is created per sample. Otherwise a
-#'   plain \code{FOV} is used.
 #' @param molecules Logical, whether to convert row geometries (such as
 #'   \code{txSpots}) to FOV molecules.
 #' @param flip Whether to flip the y coordinates. \code{"geometry"} (the
@@ -1652,8 +1546,8 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
 #'   coordinates. Coordinates are always translated so that their bounding box
 #'   starts at zero; when images are present, the image extent is used as the
 #'   bounding box.
-#' @param image_scalefactors Which image to store in the \code{VisiumV2}
-#'   object, \code{"lowres"} or \code{"hires"}. Ignored when \code{image = FALSE}.
+#' @param image_id ID of one image to use for the Seurat object. Defaults to the
+#' first one.
 #' @param maxcell Maximum number of pixels retained when a
 #'   \code{SpatRasterImage} is loaded into memory, passed to
 #'   \code{\link{toExtImage}}. This downsamples large images before they are
@@ -1667,7 +1561,6 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
 #' @param verbose Logical, whether to print progress messages.
 #' @return A \code{Seurat} object.
 #' @name toSeurat
-#' @aliases toSeurat as.Seurat.SpatialFeatureExperiment
 #' @seealso \code{\link{toSpatialFeatureExperiment}}
 #' @concept SpatialFeatureExperiment class
 #' @examples
@@ -1680,18 +1573,12 @@ setMethod("toSpatialFeatureExperiment", "Seurat",
 setMethod(
     "toSeurat", "SpatialFeatureExperiment",
     function(x, assay = NULL, project = "SpatialFeatureExperiment",
-             image = TRUE, molecules = TRUE, flip = c("geometry", "none"),
-             image_scalefactors = c("lowres", "hires"), maxcell = 1e7,
-             resolution = 4L, verbose = TRUE) {
+             image_id = imageIDs(x)[1], molecules = TRUE, flip = c("geometry", "none"),
+             maxcell = 1e7, resolution = 4L, verbose = TRUE) {
         .sfe_to_seu(
-            x, assay = assay, project = project, image = image,
-            molecules = molecules, flip = flip,
-            image_scalefactors = image_scalefactors, maxcell = maxcell,
+            x, assay = assay, project = project, image_id = image_id,
+            molecules = molecules, flip = flip, maxcell = maxcell,
             resolution = resolution, verbose = verbose
         )
     }
 )
-
-#' @rdname toSeurat
-#' @exportS3Method SeuratObject::as.Seurat
-as.Seurat.SpatialFeatureExperiment <- function(x, ...) toSeurat(x, ...)

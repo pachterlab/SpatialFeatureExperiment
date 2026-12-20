@@ -2,23 +2,19 @@
 % Please edit documentation in R/coerce.R
 \name{toSeurat}
 \alias{toSeurat}
-\alias{as.Seurat.SpatialFeatureExperiment}
 \title{Convert a SpatialFeatureExperiment to a Seurat object}
 \usage{
 \S4method{toSeurat}{SpatialFeatureExperiment}(
   x,
   assay = NULL,
   project = "SpatialFeatureExperiment",
-  image = TRUE,
+  image_id = imageIDs(x)[1],
   molecules = TRUE,
   flip = c("geometry", "none"),
-  image_scalefactors = c("lowres", "hires"),
   maxcell = 1e+07,
   resolution = 4L,
   verbose = TRUE
 )
-
-\method{as.Seurat}{SpatialFeatureExperiment}(x, ...)
 }
 \arguments{
 \item{x}{A \code{SpatialFeatureExperiment} object.}
@@ -28,9 +24,8 @@ to \code{mainExpName(x)}, or \code{"RNA"} if that is not set.}
 
 \item{project}{Project name for the Seurat object.}
 
-\item{image}{Logical, whether to add images to the Seurat object. If images
-are present, one \code{VisiumV2} object is created per sample. Otherwise a
-plain \code{FOV} is used.}
+\item{image_id}{ID of one image to use for the Seurat object. Defaults to the
+first one.}
 
 \item{molecules}{Logical, whether to convert row geometries (such as
 \code{txSpots}) to FOV molecules.}
@@ -42,9 +37,6 @@ left. Use \code{"none"} if the geometries are already in image
 coordinates. Coordinates are always translated so that their bounding box
 starts at zero; when images are present, the image extent is used as the
 bounding box.}
-
-\item{image_scalefactors}{Which image to store in the \code{VisiumV2}
-object, \code{"lowres"} or \code{"hires"}. Ignored when \code{image = FALSE}.}
 
 \item{maxcell}{Maximum number of pixels retained when a
 \code{SpatRasterImage} is loaded into memory, passed to
